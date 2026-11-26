@@ -302,6 +302,67 @@ function fecharCiclo(state, opcoes = {}, hoje = hojeLuanda()) {
   };
 }
 
+// Edição dos dados financeiros nas Definições («Os meus dados»): rendimento, datas e percentagens.
+// • Actualiza só o ciclo em curso. Não apaga nem altera despesas, entradas, histórico de períodos,
+//   saldos transportados nem os objectivos (o histórico anterior fica como está).
+// • diaPagamento acompanha a data do próximo pagamento (usado para os pagamentos seguintes).
+// • Se a data do último pagamento mudou (só possível antes de existir um período fechado), o identificador do
+//   período mudou: o salário já confirmado e a acumulação automática dos objectivos acompanham a nova data,
+//   para não pedir nova confirmação nem somar outra vez a poupança do mesmo período.
+function aplicarEdicaoDados(prev, data) {
+  const base = prev || {};
+  const d = data || {};
+  const novo = { ...base, ...d };
+  if (d.pct) {
+    const p = {};
+    IDS_CATS.forEach(c => { p[c] = Math.max(0, Math.round(numSeguro(d.pct[c]))); });
+    novo.pct = p;
+  }
+  const proxAntes = soData(base.proximoPagamento), proxDepois = soData(d.proximoPagamento);
+  if (proxDepois && proxDepois !== proxAntes) novo.diaPagamento = Number(proxDepois.slice(8, 10));
+  const recAntes = soData(base.dataRecebimento), recDepois = soData(d.dataRecebimento);
+  if (recDepois && recAntes && recDepois !== recAntes) {
+    if (base.periodoSalarioConfirmado === base.dataRecebimento) novo.periodoSalarioConfirmado = d.dataRecebimento;
+    if (Array.isArray(base.objectivos)) {
+      novo.objectivos = base.objectivos.map(g => (g && g.ultimoPeriodoAuto === base.dataRecebimento) ? { ...g, ultimoPeriodoAuto: d.dataRecebimento } : g);
+    }
+  }
+  return novo;
+}
+
+// Validação das datas e valores da edição. Devolve a mensagem de erro ou null. Os períodos já fechados
+// protegem-se: com histórico, a data do último pagamento não se altera aqui (o lançamento das datas
+// entre períodos deixaria de contar ou contaria duas vezes).
+function validarEdicaoDatas(state, { dataRecebimento, proximoPagamento }, hoje = hojeLuanda()) {
+  const rec = soData(dataRecebimento), prox = soData(proximoPagamento);
+  if (!rec || !prox) return "Indica as duas datas.";
+  const temHistorico = Array.isArray(state.historicoPeriodos) && state.historicoPeriodos.length > 0;
+  const recMudou = rec !== soData(state.dataRecebimento);
+  const proxMudou = prox !== soData(state.proximoPagamento);
+  if (recMudou && temHistorico) return "O período actual já começou; esta data não se altera aqui.";
+  if (recMudou && rec > hoje) return "A data do último pagamento não pode ser no futuro.";
+  if (prox <= rec) return "O próximo pagamento tem de ser depois do último.";
+  if (proxMudou && prox <= hoje) return "A data do próximo pagamento tem de ser no futuro.";
+  return null;
+}
+
+// Aplica ao estado local o resultado de um reinício confirmado pelo servidor. O servidor é a fonte oficial: o estado passa a ser exactamente o que o servidor devolveu (sobre os valores por
+// omissão), por isso uma propriedade ausente no servidor NÃO recupera um valor antigo do cache. Do estado local só
+// se mantêm os campos que não vivem em perfis.dados (assinatura, trial, sessão) e a revisão confirmada.
+const CAMPOS_SO_LOCAIS = ["estadoConta", "acessoAte", "planoAtivo", "trialInicio", "conta", "email"];
+function aplicarReinicioLocal(prev, dadosServidor, revisao) {
+  const srv = dadosServidor && typeof dadosServidor === "object" ? dadosServidor : {};
+  const novo = { ...INIT, ...srv, revisaoFinanceira: Math.max(0, Math.floor(Number(revisao) || 0)) };
+  CAMPOS_SO_LOCAIS.forEach(k => { if (prev && prev[k] !== undefined) novo[k] = prev[k]; });
+  if (!novo.nome && prev && prev.nome) novo.nome = prev.nome;
+  // Guias vistos só sobem (nunca recuam): se algum foi visto nesta sessão e ainda não chegou ao servidor, não reaparece.
+  const gv = { ...(srv.guiasVisualizados && typeof srv.guiasVisualizados === "object" ? srv.guiasVisualizados : {}) };
+  const gl = prev && prev.guiasVisualizados && typeof prev.guiasVisualizados === "object" ? prev.guiasVisualizados : {};
+  Object.keys(gl).forEach(k => { gv[k] = Math.max(Number(gv[k]) || 0, Number(gl[k]) || 0); });
+  novo.guiasVisualizados = gv;
+  return novo;
+}
+
 // ── Notificações (tabela public.notificacoes; só leitura do utilizador + marcar como lida) ──
 const dataNotif = (n) => new Date(n.criada_em || n.criado_em || n.created_at || 0).getTime() || 0;
 
@@ -553,14 +614,210 @@ async function carregarPerfil(userId) {
   return data;
 }
 
-// Persiste o estado da app em perfis.dados (chamado com debounce)
+// Persiste o estado da app em perfis.dados (chamado com debounce).
+// Devolve true (aceite), false (falhou) ou "conflito": o servidor recusou a gravação porque os dados que
+// a app tinha já não são os actuais (reinício financeiro feito entretanto, p. ex. noutro aparelho).
+// Em caso de conflito NÃO se reenvia nada: a app recarrega os dados do servidor.
 async function guardarDados(userId, dados) {
-  const { error } = await supabase
-    .from("perfis")
-    .update({ dados, atualizado_em: new Date().toISOString() })
-    .eq("id", userId);
-  if (error) { console.error("guardarDados:", error.message); return false; }
-  return true; // o servidor não devolveu erro: a gravação foi aceite
+  let resp;
+  try {
+    resp = await supabase
+      .from("perfis")
+      .update({ dados, atualizado_em: new Date().toISOString() })
+      .eq("id", userId)
+      .select("id"); // devolve a linha realmente actualizada: sem ela (RLS, linha inexistente) a gravação NÃO conta
+  } catch (e) {
+    console.error("guardarDados:", e);
+    return false; // falha de rede: nada foi confirmado
+  }
+  const { data, error } = resp || {};
+  if (error) {
+    if (error.code === "KL001" || /revisao_financeira_desactualizada/.test(error.message || "")) {
+      console.error("guardarDados: dados desactualizados (revisão financeira)");
+      return "conflito";
+    }
+    console.error("guardarDados:", error.message);
+    return false;
+  }
+  // O Supabase não devolve erro quando nenhuma linha é actualizada (RLS, perfil inexistente): confirma-se a linha.
+  if (!Array.isArray(data) || data.length !== 1 || data[0]?.id !== userId) {
+    console.error("guardarDados: nenhuma linha foi actualizada");
+    return false;
+  }
+  return true; // o servidor confirmou que o perfil foi actualizado
+}
+
+// ── Cache local por utilizador ────────────────────────────────────────────────────────────────────
+// Chave klaco_state:<userId> (userId = perfis.id da conta autenticada). Um único objecto guarda o proprietário, os
+// dados, a revisão financeira e o estado de sincronização. Só se escreve depois de o perfil ter sido lido do
+// servidor. Um cache sem proprietário identificável (a chave antiga «klaco_state») NUNCA é recuperado nem associado a
+// uma conta: é guardado à parte (klaco_cache_legado). Dados locais ainda não sincronizados são preservados à parte
+// (klaco_nao_sincronizado:<userId>), sem sobrescrever nem associar a outra conta, e nunca são enviados sozinhos.
+const CACHE_LEGADO = "klaco_state";
+const chaveCache = (uid) => `klaco_state:${uid}`;
+const chaveNaoSincronizado = (uid) => `klaco_nao_sincronizado:${uid}`;
+function lerCache(uid) {
+  try {
+    const c = JSON.parse(window.localStorage.getItem(chaveCache(uid)) || "null");
+    if (c && c.dono === uid && c.dados && typeof c.dados === "object") return c;
+  } catch (e) {}
+  return null;
+}
+function escreverCache(uid, estado, sincronizado) {
+  if (cacheProtegido.has(uid)) return false; // a cópia não sincronizada não ficou preservada: o cache original mantém-se
+  try {
+    window.localStorage.setItem(chaveCache(uid), JSON.stringify({
+      v: 1, dono: uid, revisao: Math.max(0, Math.floor(Number(estado && estado.revisaoFinanceira) || 0)),
+      sincronizado: !!sincronizado, atualizadoEm: new Date().toISOString(), dados: estado,
+    }));
+    return true;
+  } catch (e) { return false; }
+}
+// Preserva à parte o cache desta conta se tiver alterações por sincronizar. Cada versão diferente é acrescentada
+// (nunca se elimina nem se substitui uma anterior; versões idênticas não se duplicam). Formato: { dono, versoes:[{ preservadoEm,
+// revisao, dados }] }; o formato antigo (um só objecto { dono, preservadoEm, revisao, dados }) continua a ser lido.
+// Devolve true se não havia nada a preservar ou se a cópia ficou guardada; false se o armazenamento falhou ou a cópia
+// existente não é desta conta. Nesse caso o cache original NÃO pode ser substituído nem eliminado (cacheProtegido).
+const cacheProtegido = new Set();
+function preservarNaoSincronizado(uid) {
+  if (!uid) return true;
+  try {
+    const c = lerCache(uid);
+    if (!c || c.sincronizado || !c.dados.setup) { cacheProtegido.delete(uid); return true; }
+    const k = chaveNaoSincronizado(uid);
+    const bruto = window.localStorage.getItem(k);
+    let versoes = [];
+    if (bruto) {
+      const ant = JSON.parse(bruto);
+      if (!ant || ant.dono !== uid) throw new Error("dono"); // nunca misturar nem substituir cópias de outro proprietário
+      versoes = Array.isArray(ant.versoes) ? ant.versoes : (ant.dados ? [{ preservadoEm: ant.preservadoEm, revisao: ant.revisao, dados: ant.dados }] : []);
+    }
+    const dadosJson = JSON.stringify(c.dados);
+    if (!versoes.some(v => v && JSON.stringify(v.dados) === dadosJson)) {
+      versoes = [...versoes, { preservadoEm: new Date().toISOString(), revisao: c.revisao, dados: c.dados }];
+      window.localStorage.setItem(k, JSON.stringify({ dono: uid, versoes }));
+      if (!window.localStorage.getItem(k)) throw new Error("nao_guardou");
+    }
+    cacheProtegido.delete(uid);
+    return true;
+  } catch (e) { cacheProtegido.add(uid); return false; }
+}
+// Cache da versão anterior (sem proprietário): fica à parte, nunca usado; a chave antiga deixa de existir.
+function preservarCacheLegado() {
+  try {
+    const b = window.localStorage.getItem(CACHE_LEGADO);
+    if (!b) return;
+    if (!window.localStorage.getItem("klaco_cache_legado")) window.localStorage.setItem("klaco_cache_legado", b);
+    if (window.localStorage.getItem("klaco_cache_legado")) window.localStorage.removeItem(CACHE_LEGADO);
+    window.localStorage.removeItem("klaco_state_dono");
+  } catch (e) {}
+}
+
+// ── Reinício financeiro por confirmar ─────────────────────────────────────────────────────────────
+// Chave klaco_reinicio_pendente:<userId>. Registado e CONFIRMADO (lido de volta) ANTES de chamar a RPC; se o
+// armazenamento falhar, o reinício não é executado. Sobrevive a refresh, logout, troca de conta e falhas de
+// comunicação. Só se apaga quando o proprietário e o UUID da operação correspondem e o resultado é definitivo.
+const chaveReinicio = (uid) => `klaco_reinicio_pendente:${uid}`;
+function lerReinicioPendente(userId) {
+  try {
+    const r = JSON.parse(window.localStorage.getItem(chaveReinicio(userId)) || "null");
+    if (r && r.userId === userId && typeof r.operacaoId === "string" && Number.isFinite(Number(r.revisaoEsperada))
+        && typeof r.apagarObjectivos === "boolean" && r.config && typeof r.config === "object") return r;
+  } catch (e) {}
+  return null;
+}
+// operacao: { operacaoId, revisaoEsperada, apagarObjectivos, config }. Devolve o registo confirmado ou null.
+function guardarReinicioPendente(userId, operacao) {
+  try {
+    if (!userId || !operacao || !operacao.operacaoId) return null;
+    const reg = {
+      userId, operacaoId: operacao.operacaoId, revisaoEsperada: Number(operacao.revisaoEsperada) || 0,
+      apagarObjectivos: !!operacao.apagarObjectivos, config: operacao.config, criadoEm: new Date().toISOString(),
+    };
+    window.localStorage.setItem(chaveReinicio(userId), JSON.stringify(reg));
+    const lido = lerReinicioPendente(userId);
+    return lido && lido.operacaoId === reg.operacaoId ? lido : null;
+  } catch (e) { return null; }
+}
+function limparReinicioPendente(userId, operacaoId) {
+  try {
+    const r = lerReinicioPendente(userId);
+    if (!r || r.userId !== userId || r.operacaoId !== operacaoId) return false;
+    window.localStorage.removeItem(chaveReinicio(userId));
+    return true;
+  } catch (e) { return false; }
+}
+
+// Revisão financeira vinda do servidor (perfis.revisao_financeira; 0 se a coluna ainda não existe).
+const revisaoDoPerfil = (perfil) => ({ revisaoFinanceira: Math.max(0, Math.floor(Number(perfil && perfil.revisao_financeira) || 0)) });
+
+// Estado da app a partir do perfil lido do servidor. O SERVIDOR é a fonte oficial: o estado é construído só com
+// os valores por omissão + o que o servidor devolveu, por isso uma propriedade ausente no servidor não recupera
+// um valor antigo do cache local (localStorage) e o cache nunca é associado à revisão financeira do servidor.
+// Do estado local só se mantém o que não vive em perfis.dados (conta, email se o perfil não o trouxer).
+function estadoDoServidor(prev, perfil, dados, contaInfo, extra) {
+  const d = dados && typeof dados === "object" ? dados : {};
+  return {
+    ...INIT, ...d, ...contaInfo, ...revisaoDoPerfil(perfil),
+    ...(perfil && perfil.nome ? { nome: perfil.nome } : {}),
+    ...(d.conta === undefined && prev && prev.conta !== undefined ? { conta: prev.conta } : {}),
+    email: (perfil && perfil.email) || (prev && prev.email) || INIT.email,
+    ...(extra || {}),
+  };
+}
+
+// ── Recomeçar vida financeira (RPC reiniciar_vida_financeira) ──────────────────────────────────
+// A opção só existe se o servidor disser que está disponível (protecções instaladas e interruptor ligado).
+async function reinicioDisponivelNoServidor() {
+  try {
+    const { data, error } = await supabase.rpc("reinicio_financeiro_disponivel");
+    if (error) return false;
+    return data?.ok === true && data?.disponivel === true;
+  } catch (e) { return false; }
+}
+// Resultado: { estado: "ok" | "conflito" | "recusado" | "incerto", dados?, revisao?, codigo? }
+//  - "ok": o servidor gravou (ou já tinha gravado esta mesma operação) e devolveu os dados actualizados;
+//  - "conflito": os dados da app estavam desactualizados; nada foi apagado;
+//  - "recusado": o servidor validou e recusou (nada foi apagado);
+//  - "incerto": sem resposta fiável (rede, tempo esgotado, erro do servidor). O resultado tem de ser
+//    consultado no servidor antes de permitir nova tentativa.
+async function executarReinicioFinanceiro({ operacao, revisao, apagarObjectivos, config }) {
+  try {
+    const { data, error } = await supabase.rpc("reiniciar_vida_financeira", {
+      p_operacao: operacao, p_revisao_esperada: revisao, p_apagar_objectivos: !!apagarObjectivos, p_config: config,
+    });
+    if (error || !data || typeof data !== "object" || typeof data.ok !== "boolean") return { estado: "incerto" };
+    if (data.ok === true) {
+      if (!data.dados || typeof data.dados !== "object" || !Number.isFinite(Number(data.revisao))) return { estado: "incerto" };
+      return { estado: "ok", dados: data.dados, revisao: Number(data.revisao) };
+    }
+    if (data.codigo === "revisao_desactualizada") return { estado: "conflito", dados: data.dados || null, revisao: Number(data.revisao) || 0 };
+    return { estado: "recusado", codigo: data.codigo || "erro" };
+  } catch (e) { return { estado: "incerto" }; }
+}
+// Consulta o servidor depois de um resultado incerto. Devolve null se não conseguiu consultar (a app
+// continua a bloquear nova tentativa) ou { aplicado, revisao, dados }.
+async function consultarResultadoReinicio(userId, operacao, revisaoAntes) {
+  try {
+    const { data, error } = await supabase.from("perfis").select("dados, revisao_financeira").eq("id", userId).single();
+    if (error || !data) return null;
+    const revisao = Math.max(0, Math.floor(Number(data.revisao_financeira) || 0));
+    const aplicado = !!(data.dados && data.dados.ultimoReinicio && data.dados.ultimoReinicio.id === operacao);
+    return { aplicado, revisao, mudou: revisao !== revisaoAntes, dados: data.dados || {} };
+  } catch (e) { return null; }
+}
+
+// Guarda no servidor UM guia como visualizado (perfis.dados.guiasVisualizados[<guia>] = versão), sem gravar o estado
+// financeiro nem outras preferências. Devolve true só se o servidor confirmou. Se falhar, a app não volta a mostrar
+// o guia nesta sessão e o estado local (que também se grava com a gravação normal) acaba por o persistir.
+async function marcarGuiaVisualizado(guia, versao) {
+  try {
+    const { data, error } = await supabase.rpc("marcar_guia_visualizado", { p_guia: guia, p_versao: versao });
+    if (error) { console.error("marcarGuiaVisualizado:", error.message); return false; }
+    if (data?.ok === true) return true;
+    console.error("marcarGuiaVisualizado:", data?.codigo || data);
+    return false;
+  } catch (e) { console.error("marcarGuiaVisualizado:", e); return false; }
 }
 
 // ── Métricas: origem do registo e primeira atividade financeira ────────────────
@@ -635,7 +892,8 @@ async function enviarAvaliacaoSupabase(userId, estrelas, texto) {
 async function guardarRefConvite(userId, codigoRef) {
   if (!userId || !codigoRef) return;
   // Lê os dados atuais e adiciona o refConvite sem apagar o resto
-  const { data } = await supabase.from("perfis").select("dados").eq("id", userId).single();
+  const { data, error: erroLeitura } = await supabase.from("perfis").select("dados").eq("id", userId).single();
+  if (erroLeitura || !data) { console.error("guardarRefConvite: perfil não lido; nada foi gravado"); return; } // nunca grava dados incompletos
   const dados = { ...(data?.dados || {}), refConvite: codigoRef };
   const { error } = await supabase.from("perfis").update({ dados }).eq("id", userId);
   if (error) console.error("guardarRefConvite:", error.message);
@@ -1605,7 +1863,7 @@ function DashboardScreen({ state, onAddExpense, onAddEntrada, onOpenCharts, onOp
       {bannerPagar}
 
       {/* Hero */}
-      <div style={{
+      <div data-guia="limite-diario" style={{
         ...S.heroCard,
         background: heroPositive
           ? "linear-gradient(160deg,rgba(245,158,11,0.16),rgba(245,158,11,0.03) 60%)"
@@ -1970,7 +2228,7 @@ function GrupoConfig({ titulo, children }) {
   );
 }
 
-function SettingsScreen({ docsLegais = DOCS_LEGAIS, state, onToggleNotif, onBack, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste }) {
+function SettingsScreen({ docsLegais = DOCS_LEGAIS, state, reinicioOk = false, onReiniciar, onGuias, onToggleNotif, onBack, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste }) {
   const [mostrarSuporte, setMostrarSuporte] = useState(false);
   const [confirmarLogout, setConfirmarLogout] = useState(false);
   const [docLegal, setDocLegal] = useState(null);
@@ -2029,11 +2287,13 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, state, onToggleNotif, onBack
         <GrupoConfig titulo="O TEU DINHEIRO">
           <LinhaConfig icone="list" titulo="Todas as despesas" sub="Ver, editar ou apagar" onClick={onVerDespesas} />
           <LinhaConfig icone="arrowin" titulo="Todas as entradas" sub="13º, bónus, subsídios e mais" onClick={onVerEntradas} />
-          <LinhaConfig icone="tag" titulo="As minhas etiquetas" sub="Descrições guardadas para lançar mais rápido" onClick={onVerEtiquetas} ultimo />
+          <LinhaConfig icone="tag" titulo="As minhas etiquetas" sub="Descrições guardadas para lançar mais rápido" onClick={onVerEtiquetas} ultimo={!reinicioOk} />
+          {reinicioOk && <LinhaConfig icone="refresh" titulo="Recomeçar vida financeira" sub="Eliminar o histórico e começar um novo planeamento" onClick={onReiniciar} ultimo />}
         </GrupoConfig>
 
         <GrupoConfig titulo="COMUNIDADE E AJUDA">
           <LinhaConfig icone="users" titulo="Convidar amigos" sub="Convida amigos para a Klaco" onClick={onOpenConvite} />
+          <LinhaConfig icone="bulb" titulo="Guias e novidades" sub="Volta a ver como a Klaco funciona" onClick={onGuias} />
           <LinhaConfig icone="star" titulo="Deixar a tua opinião" sub="Avalia a Klaco e diz-nos o que achas" onClick={onOpenAvaliacao} />
           <LinhaConfig icone="chat" titulo="Suporte e dúvidas" sub="Pagamentos, sugestões e problemas técnicos" onClick={() => setMostrarSuporte(true)} ultimo />
         </GrupoConfig>
@@ -2076,7 +2336,7 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, state, onToggleNotif, onBack
 }
 
 // ── EDITAR OS MEUS DADOS ──────────────────────────────────────────────────────
-function EditarDadosScreen({ state, onSave, onBack }) {
+function EditarDadosScreen({ state, onSave, onBack, reinicioOk = false, onReiniciar }) {
   const [nome, setNome] = useState(state.nome || "");
   const [salario, setSalario] = useState(String(state.salario));
   const [salarioDisplay, setSalarioDisplay] = useState(
@@ -2086,6 +2346,7 @@ function EditarDadosScreen({ state, onSave, onBack }) {
   const [proximoPagamento, setProximoPagamento] = useState(state.proximoPagamento);
   const [pct, setPct] = useState({ ...state.pct });
   const [guardado, setGuardado] = useState(false);
+  const [aGuardar, setAGuardar] = useState(false);
 
   const handleSalario = (raw) => {
     const { valor, display } = parseValorInput(raw);
@@ -2101,7 +2362,10 @@ function EditarDadosScreen({ state, onSave, onBack }) {
 
   const totalPct = Object.values(pct).reduce((a, b) => a + (parseInt(b) || 0), 0);
   const sal = parseFloat(salario) || 0;
-  const valid = sal > 0 && totalPct === 100 && dataRecebimento && proximoPagamento;
+  // Datas: validadas antes de gravar (períodos já fechados não se alteram aqui).
+  const erroDatas = validarEdicaoDatas(state, { dataRecebimento, proximoPagamento });
+  const periodoFechado = Array.isArray(state.historicoPeriodos) && state.historicoPeriodos.length > 0;
+  const valid = sal > 0 && totalPct === 100 && !erroDatas;
 
   return (
     <div style={S.screen}>
@@ -2111,6 +2375,23 @@ function EditarDadosScreen({ state, onSave, onBack }) {
         <div style={{ width: 60 }} />
       </div>
       <div style={{ padding: "0 16px" }}>
+        {/* Aviso: alterar não apaga o histórico */}
+        <div style={{ background: "#101010", border: "1px solid #1C1C1C", borderRadius: 14, padding: "12px 14px", marginBottom: 20, fontSize: "0.82em", color: "#BDB3A0", lineHeight: 1.55 }}>
+          Alterar o rendimento, as datas ou as percentagens actualiza o período actual e <strong style={{ color: "#E8E0D0" }}>não elimina o teu histórico anterior</strong>.
+          {reinicioOk && (
+            <>
+              {" "}Se queres começar de novo, do zero, existe uma opção própria:{" "}
+              {onReiniciar && (
+                <button onClick={onReiniciar}
+                  style={{ background: "transparent", border: "none", padding: 0, color: "#F59E0B", fontWeight: 700, fontSize: "1em", cursor: "pointer", fontFamily: "inherit", textDecoration: "underline" }}>
+                  Recomeçar vida financeira
+                </button>
+              )}
+              {!onReiniciar && <strong style={{ color: "#F59E0B" }}>Recomeçar vida financeira</strong>}
+              {" "}(Definições → O teu dinheiro).
+            </>
+          )}
+        </div>
         <div style={S.field}>
           <label style={S.label}>O TEU NOME</label>
           <input type="text" value={nome} onChange={e => setNome(e.target.value)} placeholder="O teu nome" style={S.input} />
@@ -2125,11 +2406,20 @@ function EditarDadosScreen({ state, onSave, onBack }) {
         </div>
         <div style={S.field}>
           <label style={S.label}>DATA DO ÚLTIMO PAGAMENTO</label>
-          <input type="date" value={dataRecebimento} onChange={e => setDataRecebimento(e.target.value)} style={S.dateInput} />
+          <input type="date" value={dataRecebimento} onChange={e => setDataRecebimento(e.target.value)} disabled={periodoFechado}
+            style={{ ...S.dateInput, ...(periodoFechado ? { opacity: 0.55 } : {}) }} />
+          {periodoFechado && (
+            <div style={{ fontSize: "0.78em", color: "#9F9582", marginTop: 6, lineHeight: 1.45 }}>
+              O período actual começou quando confirmaste o pagamento. Para proteger o teu histórico, esta data não se altera aqui.
+            </div>
+          )}
         </div>
         <div style={S.field}>
           <label style={S.label}>DATA DO PRÓXIMO PAGAMENTO</label>
           <input type="date" value={proximoPagamento} onChange={e => setProximoPagamento(e.target.value)} style={S.dateInput} />
+          {erroDatas && (
+            <div role="alert" style={{ fontSize: "0.8em", color: "#EF4444", marginTop: 6, lineHeight: 1.45 }}>{erroDatas}</div>
+          )}
         </div>
 
         <label style={{ ...S.label, marginBottom: 12, display: "block" }}>PERCENTAGENS</label>
@@ -2155,9 +2445,16 @@ function EditarDadosScreen({ state, onSave, onBack }) {
           </div>
         </div>
 
-        <button disabled={!valid} onClick={() => { onSave({ nome: nome.trim(), salario: sal, dataRecebimento, proximoPagamento, pct }); setGuardado(true); setTimeout(() => setGuardado(false), 2600); }}
-          style={{ ...S.btn, opacity: valid ? 1 : 0.4, marginBottom: 12 }}>
-          Guardar alterações
+        <button disabled={!valid || aGuardar} onClick={async () => {
+            if (aGuardar) return;
+            setAGuardar(true);
+            let r = null;
+            try { r = await onSave({ nome: nome.trim(), salario: sal, dataRecebimento, proximoPagamento, pct }); } catch (e) { r = { ok: false }; }
+            setAGuardar(false);
+            if (r && r.ok) { setGuardado(true); setTimeout(() => setGuardado(false), 2600); } // sucesso só depois de o servidor confirmar
+          }}
+          style={{ ...S.btn, opacity: valid && !aGuardar ? 1 : 0.4, marginBottom: 12 }}>
+          {aGuardar ? "A guardar…" : "Guardar alterações"}
         </button>
         {guardado && (
           <div style={{ background: "#0A1A0A", border: "1px solid #22C55E40", borderRadius: 12, padding: "12px 16px", marginBottom: 20, animation: "slideUp 0.2s ease", display: "flex", alignItems: "center", gap: 8 }}>
@@ -2165,6 +2462,526 @@ function EditarDadosScreen({ state, onSave, onBack }) {
             <span style={{ fontSize: "0.86em", color: "#22C55E", fontWeight: 600 }}>Guardado. O teu número já reflete as alterações.</span>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+// ── RECOMEÇAR VIDA FINANCEIRA ─────────────────────────────────────────────────
+// Elimina o histórico financeiro e começa um novo planeamento, na mesma conta e com a mesma subscrição.
+// Fluxo: aviso → nova configuração → resumo → confirmação (escrever RECOMEÇAR) → resultado.
+// O sucesso só é mostrado depois de o servidor confirmar (RPC reiniciar_vida_financeira). O aviso do
+// início aparece sempre que a operação é iniciada, mesmo que o guia já tenha sido visto.
+const FRASE_REINICIO = "RECOMEÇAR";
+const novoUuid = () => (typeof crypto !== "undefined" && crypto.randomUUID)
+  ? crypto.randomUUID()
+  : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 0x3) | 0x8).toString(16); });
+const MSG_REINICIO = {
+  rendimento_invalido: "O rendimento indicado não é válido.",
+  datas_invalidas: "Confirma as datas dos pagamentos.",
+  percentagens_invalidas: "As percentagens têm de ser números inteiros e somar 100%.",
+  tipo_rendimento_invalido: "Confirma o tipo de rendimento.",
+  nao_disponivel: "Esta opção não está disponível neste momento.",
+  reinicio_pendente: "Há um reinício por confirmar. Confirma-o primeiro.",
+  armazenamento_falhou: "Não foi possível guardar o registo local da operação, por segurança não a iniciámos. Nada foi apagado. Liberta espaço ou desactiva o modo privado e tenta de novo.",
+  dados_a_actualizar: "Estamos a actualizar os teus dados a partir do servidor. Tenta daqui a instantes.",
+  sessao_alterada: "A sessão mudou. Entra de novo e repete.",
+  nao_autenticado: "A tua sessão expirou. Entra de novo.",
+  sem_configuracao: "A tua conta ainda não tem o planeamento configurado.",
+};
+
+function ReiniciarVidaFinanceiraScreen({ state, pendente = null, onVoltar, onExecutar, onVerificar, onConcluir }) {
+  const hoje = hojeLuanda();
+  const dataInicial = (soData(state.dataRecebimento) && soData(state.dataRecebimento) <= hoje) ? soData(state.dataRecebimento) : hoje;
+  const proximoInicial = (soData(state.proximoPagamento) && soData(state.proximoPagamento) > hoje)
+    ? soData(state.proximoPagamento)
+    : mesSeguinte(hoje, numSeguro(state.diaPagamento) || Number(hoje.slice(8, 10)));
+
+  // «pendente»: operação por confirmar (resultado incerto, mesmo depois de um refresh). Retoma-se com o MESMO
+  // identificador, a MESMA revisão e a MESMA configuração; nunca se gera uma operação nova enquanto existir.
+  const [passo, setPasso] = useState(pendente ? "resultado" : "aviso"); // aviso | config | resumo | confirmar | resultado
+  const [disp, setDisp] = useState(null);       // null = a verificar | true | false
+  const [salario, setSalario] = useState(String(state.salario || ""));
+  const [salarioDisplay, setSalarioDisplay] = useState(state.salario ? parseValorInput(String(state.salario).replace(".", ",")).display : "");
+  const [pct, setPct] = useState({ ...DEFAULT_PCT, ...(state.pct || {}) });
+  const [variavel, setVariavel] = useState(!!state.rendimentoVariavel);
+  const [comecouAgora, setComecouAgora] = useState(false);
+  const [dataRecebimento, setDataRecebimento] = useState(dataInicial);
+  const [proximoPagamento, setProximoPagamento] = useState(proximoInicial);
+  const [apagarObjectivos, setApagarObjectivos] = useState(false);
+  const [frase, setFrase] = useState("");
+  const [aExecutar, setAExecutar] = useState(false);
+  const [aviso, setAviso] = useState(null);           // mensagem de erro (nada foi apagado)
+  const [resultado, setResultado] = useState(pendente ? "verificando" : null);   // null | "ok" | "conflito" | "incerto" | "verificando" | "nao_aplicado"
+  const operacao = useRef(pendente ? pendente.operacaoId : novoUuid()); // o mesmo identificador em todas as tentativas desta operação
+  const emCurso = useRef(false);                      // impede execuções duplicadas
+  const revisaoAntes = useRef(pendente ? Number(pendente.revisaoEsperada) || 0 : (state.revisaoFinanceira || 0));
+  const usada = useRef(pendente ? { config: pendente.config, apagar: !!pendente.apagarObjectivos } : null); // configuração da operação em curso
+
+  useEffect(() => {
+    let vivo = true;
+    reinicioDisponivelNoServidor().then(ok => { if (vivo) setDisp(ok); });
+    return () => { vivo = false; };
+  }, []);
+
+  const sal = parseFloat(salario) || 0;
+  const numPct = (id) => Math.max(0, Math.min(100, parseInt(pct[id], 10) || 0));
+  const totalPct = CATS.reduce((t, c) => t + numPct(c.id), 0);
+  const recEfectiva = comecouAgora ? hoje : dataRecebimento;
+  const erroDatas = (() => {
+    if (!proximoPagamento || !recEfectiva) return "Indica as datas.";
+    if (!comecouAgora && recEfectiva > hoje) return "O último pagamento não pode ser no futuro.";
+    if (proximoPagamento <= hoje) return "O próximo pagamento tem de ser no futuro.";
+    if (proximoPagamento <= recEfectiva) return "O próximo pagamento tem de ser depois do último.";
+    return null;
+  })();
+  const configValida = sal > 0 && totalPct === 100 && !erroDatas;
+  const objectivos = Array.isArray(state.objectivos) ? state.objectivos : [];
+  const nDespesas = (state.despesas || []).length;
+  const nEntradas = (state.entradasExtra || []).length;
+  const nPeriodos = (state.historicoPeriodos || []).length;
+  const fraseOk = frase.trim().toUpperCase() === FRASE_REINICIO;
+  const bloqueadoUI = aExecutar || resultado === "verificando";
+
+  const handlePct = (id, raw) => {
+    if (raw === "") { setPct(prev => ({ ...prev, [id]: "" })); return; }
+    setPct(prev => ({ ...prev, [id]: Math.min(100, Math.max(0, parseInt(raw, 10) || 0)) }));
+  };
+  const fmtD = (iso) => { try { const [a, m, d] = iso.split("-"); return `${d}/${m}/${a}`; } catch (e) { return iso; } };
+
+  const aplicarResultado = (r) => {
+    if (r.estado === "ok") { setResultado("ok"); setPasso("resultado"); }
+    else if (r.estado === "conflito") { setResultado("conflito"); setPasso("resultado"); }
+    else if (r.estado === "incerto") { setResultado("incerto"); setPasso("resultado"); verificar(); }
+    else if (r.estado === "erro_gravacao") { setAviso("Não foi possível iniciar o reinício. Nada foi apagado. Verifica a sessão e a ligação e tenta de novo."); }
+    else if (r.estado === "recusado") { setAviso((MSG_REINICIO[r.codigo] || "Não foi possível recomeçar.") + " Nada foi apagado."); }
+  };
+
+  const executar = async () => {
+    if (emCurso.current || !fraseOk || !configValida) return;
+    emCurso.current = true; setAExecutar(true); setAviso(null);
+    try {
+      const config = {
+        salario: sal, dataRecebimento: recEfectiva, proximoPagamento,
+        pct: { necessidades: numPct("necessidades"), qualidade: numPct("qualidade"), investimento: numPct("investimento") },
+        rendimentoVariavel: variavel, semEntradaInicial: comecouAgora,
+      };
+      if (!usada.current) usada.current = { config, apagar: apagarObjectivos && objectivos.length > 0 };
+      const r = await onExecutar({ operacao: operacao.current, config: usada.current.config, apagarObjectivos: usada.current.apagar });
+      if (r && r.estado !== "em_curso") aplicarResultado(r);
+    } finally { emCurso.current = false; setAExecutar(false); }
+  };
+  // Repetir a MESMA operação (mesmo identificador, revisão e configuração): seguro, o servidor nunca a aplica duas vezes.
+  const repetirMesmaOperacao = async () => {
+    if (emCurso.current || !usada.current) return;
+    emCurso.current = true; setAExecutar(true); setResultado("verificando"); setPasso("resultado");
+    try {
+      const r = await onExecutar({ operacao: operacao.current, config: usada.current.config, apagarObjectivos: usada.current.apagar });
+      if (r && r.estado !== "em_curso") aplicarResultado(r);
+      else setResultado("nao_aplicado");
+    } finally { emCurso.current = false; setAExecutar(false); }
+  };
+
+  // Resultado incerto: consulta o servidor antes de permitir nova tentativa.
+  const verificar = async () => {
+    setResultado("verificando");
+    const r = await onVerificar(operacao.current, revisaoAntes.current);
+    if (r.estado === "ok") setResultado("ok");
+    else if (r.estado === "conflito") setResultado("conflito");
+    else if (r.estado === "nao_aplicado") setResultado("nao_aplicado");
+    else setResultado("incerto");
+  };
+  // Depois de um refresh com um reinício por confirmar: confirma no servidor logo à entrada.
+  const verificarRef = useRef(null); verificarRef.current = verificar;
+  const eraPendente = useRef(!!pendente);
+  useEffect(() => { if (eraPendente.current && verificarRef.current) verificarRef.current(); }, []);
+
+  const card = { background: "#101010", border: "1px solid #1C1C1C", borderRadius: 16, padding: "14px 16px", marginBottom: 14 };
+  const titulo = { fontSize: "0.72em", fontWeight: 700, letterSpacing: "0.09em", color: "#9F9582", marginBottom: 8 };
+  const linha = (txt, ok) => (
+    <div key={txt} style={{ display: "flex", gap: 10, alignItems: "flex-start", fontSize: "0.88em", color: "#D8D0C0", lineHeight: 1.45, marginBottom: 6 }}>
+      <span style={{ flexShrink: 0, marginTop: 2 }}><Icone nome={ok ? "check" : "x"} size={14} color={ok ? "#22C55E" : "#EF4444"} sw={2.6} /></span><span>{txt}</span>
+    </div>
+  );
+  const voltar = () => {
+    if (bloqueadoUI) return;
+    setAviso(null);
+    if (passo === "config") setPasso("aviso");
+    else if (passo === "resumo") setPasso("config");
+    else if (passo === "confirmar") { setFrase(""); setPasso("resumo"); }
+    else onVoltar();
+  };
+  const botaoSecundario = { width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginTop: 10 };
+
+  // ── Resultado ──
+  if (passo === "resultado") {
+    const msg = {
+      ok: ["Vida financeira reiniciada", "O servidor confirmou. O histórico anterior foi eliminado e o novo planeamento já está activo.", "#22C55E"],
+      conflito: ["Os teus dados já tinham sido actualizados", "Os dados desta conta foram alterados noutro aparelho ou versão da app. Carregámos o que está guardado no servidor e não apagámos nada agora. Confirma o que vês no painel.", "#F59E0B"],
+      verificando: ["A confirmar com o servidor…", "Não recebemos uma resposta clara. Estamos a verificar se o reinício foi feito. Aguarda um momento e não repitas a operação.", "#F59E0B"],
+      incerto: ["Ainda não conseguimos confirmar", "Não conseguimos saber se o reinício foi feito. Para evitar apagar duas vezes, não o repetimos sem saber. Verifica a ligação e toca em «Verificar de novo».", "#EF4444"],
+      nao_aplicado: ["Ainda não vemos o reinício no servidor", "Pode estar a terminar. Aguarda uns segundos e toca em «Verificar de novo». Se continuar sem aparecer, podes tentar de novo: repetimos a mesma operação, por isso nunca é feita duas vezes. Até haver confirmação, as alterações aos teus dados financeiros ficam em pausa.", "#F59E0B"],
+    }[resultado] || ["", "", "#F59E0B"];
+    return (
+      <div style={S.screen}>
+        <div style={{ padding: "40px 20px 0", textAlign: "center" }}>
+          <div style={{ marginBottom: 14 }}><Sol size={44} /></div>
+          <div style={{ fontSize: "1.25em", fontWeight: 800, color: msg[2], marginBottom: 10 }}>{msg[0]}</div>
+          <p style={{ fontSize: "0.92em", color: "#BDB3A0", lineHeight: 1.6, marginBottom: 24 }}>{msg[1]}</p>
+          {resultado === "ok" && <button onClick={onConcluir} style={S.btn}>Ver o meu painel</button>}
+          {resultado === "conflito" && <button onClick={onConcluir} style={S.btn}>Ver o meu painel</button>}
+          {resultado === "incerto" && <button onClick={verificar} style={S.btn}>Verificar de novo</button>}
+          {resultado === "nao_aplicado" && (
+            <>
+              <button onClick={verificar} style={S.btn}>Verificar de novo</button>
+              <button onClick={repetirMesmaOperacao} style={botaoSecundario}>Tentar de novo (mesma operação)</button>
+              <button onClick={onVoltar} style={botaoSecundario}>Sair</button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={S.screen}>
+      <div style={S.topBar}>
+        <button onClick={voltar} disabled={bloqueadoUI} style={{ ...S.backBtn, opacity: bloqueadoUI ? 0.4 : 1 }}>← Voltar</button>
+        <div style={S.screenTitle}>Recomeçar vida financeira</div>
+        <div style={{ width: 60 }} />
+      </div>
+      <div style={{ padding: "0 16px" }}>
+
+        {passo === "aviso" && (
+          <>
+            <div style={{ background: "#1A0D0D", border: "1px solid #EF444450", borderRadius: 16, padding: "14px 16px", marginBottom: 14 }}>
+              <div style={{ fontSize: "0.95em", fontWeight: 800, color: "#F87171", marginBottom: 6 }}>Atenção: isto elimina dados de forma definitiva</div>
+              <div style={{ fontSize: "0.86em", color: "#E8C8C0", lineHeight: 1.55 }}>
+                Vais apagar o teu histórico financeiro e começar um novo planeamento, na mesma conta. <strong>Não é possível desfazer.</strong> Se só mudaste de rendimento ou de datas, usa «Editar os meus dados»: o histórico mantém-se.
+              </div>
+            </div>
+            <div style={card}>
+              <div style={titulo}>O QUE VAI SER ELIMINADO</div>
+              {linha("Todas as despesas", false)}
+              {linha("Todas as entradas extra (13º, bónus, subsídios)", false)}
+              {linha("O histórico dos períodos anteriores e os saldos transportados", false)}
+              {linha("Os objectivos, só se escolheres apagá-los no passo seguinte", false)}
+            </div>
+            <div style={card}>
+              <div style={titulo}>O QUE FICA</div>
+              {linha("A tua conta: nome, telefone e email", true)}
+              {linha("O PIN e a biometria", true)}
+              {linha("A tua subscrição, os pagamentos e o período experimental", true)}
+              {linha("As preferências de notificações e as etiquetas", true)}
+              {linha("Os termos aceites e os guias já vistos", true)}
+            </div>
+            {disp === false && <div role="alert" style={{ color: "#EF4444", fontSize: "0.88em", marginBottom: 12 }}>Esta opção não está disponível neste momento.</div>}
+            <button disabled={disp !== true} onClick={() => setPasso("config")} style={{ ...S.btn, opacity: disp === true ? 1 : 0.4 }}>
+              {disp === null ? "A verificar…" : "Continuar"}
+            </button>
+            <button onClick={onVoltar} style={botaoSecundario}>Cancelar</button>
+          </>
+        )}
+
+        {passo === "config" && (
+          <>
+            <div style={{ fontSize: "0.88em", color: "#BDB3A0", lineHeight: 1.55, marginBottom: 16 }}>Confirma ou altera o teu novo planeamento.</div>
+            <div style={S.field}>
+              <label style={S.label}>RENDIMENTO MENSAL (Kz)</label>
+              <div style={{ ...S.inputGroup, marginTop: 0 }}>
+                <span style={S.currency}>Kz</span>
+                <input type="text" inputMode="decimal" value={salarioDisplay} aria-label="Rendimento mensal"
+                  onChange={e => { const { valor, display } = parseValorInput(e.target.value); setSalario(valor ? String(valor) : ""); setSalarioDisplay(display); }}
+                  placeholder="0" style={S.bigInput} />
+              </div>
+            </div>
+            <div style={S.field}>
+              <label style={S.label}>O TEU RENDIMENTO É SEMPRE IGUAL?</label>
+              <div style={{ display: "flex", gap: 8 }}>
+                {[[false, "Fixo, é sempre igual"], [true, "Varia todos os meses"]].map(([v, t]) => (
+                  <button key={t} onClick={() => setVariavel(v)} aria-pressed={variavel === v}
+                    style={{ flex: 1, background: variavel === v ? "#F59E0B15" : "#0A0A0A", border: `1px solid ${variavel === v ? "#F59E0B" : "#222"}`, borderRadius: 12, padding: "12px", cursor: "pointer", fontFamily: "inherit", color: variavel === v ? "#F59E0B" : "#8A8070", fontSize: "0.85em", fontWeight: 700 }}>{t}</button>
+                ))}
+              </div>
+            </div>
+            <button onClick={() => setComecouAgora(v => !v)} aria-pressed={comecouAgora}
+              style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", background: "#0A0A0A", border: `1px solid ${comecouAgora ? "#F59E0B" : "#222"}`, borderRadius: 12, padding: "12px 14px", cursor: "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 20 }}>
+              <div style={{ width: 22, height: 22, borderRadius: 6, border: `2px solid ${comecouAgora ? "#F59E0B" : "#444"}`, background: comecouAgora ? "#F59E0B" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                {comecouAgora && <Icone nome="check" size={14} color="#000" sw={3} />}
+              </div>
+              <span style={{ fontSize: "0.85em", color: "#E8E0D0" }}>Ainda não recebi nenhum pagamento neste novo planeamento</span>
+            </button>
+            {!comecouAgora && (
+              <div style={S.field}>
+                <label style={S.label}>DATA DO ÚLTIMO PAGAMENTO</label>
+                <input type="date" value={dataRecebimento} max={hoje} onChange={e => setDataRecebimento(e.target.value)} style={S.dateInput} />
+              </div>
+            )}
+            <div style={S.field}>
+              <label style={S.label}>{comecouAgora ? "QUANDO RECEBES O PRIMEIRO PAGAMENTO" : "DATA DO PRÓXIMO PAGAMENTO"}</label>
+              <input type="date" value={proximoPagamento} min={hoje} onChange={e => setProximoPagamento(e.target.value)} style={S.dateInput} />
+              {erroDatas && <div role="alert" style={{ fontSize: "0.8em", color: "#EF4444", marginTop: 6 }}>{erroDatas}</div>}
+            </div>
+            <label style={{ ...S.label, marginBottom: 10, display: "block" }}>PERCENTAGENS</label>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 12 }}>
+              {CATS.map(c => (
+                <div key={c.id} style={{ background: "#0A0A0A", border: `1px solid ${c.color}30`, borderRadius: 12, padding: "10px 14px", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontWeight: 600, fontSize: "0.9em", color: "#DDD", display: "inline-flex", alignItems: "center", gap: 6 }}><Emo e={c.emoji} size={16} color={c.color} /> {c.label}</span>
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <input type="number" min="0" max="100" value={pct[c.id]} aria-label={`Percentagem de ${c.label}`} onChange={e => handlePct(c.id, e.target.value)}
+                      style={{ width: 52, background: "#111", border: `1px solid ${c.color}60`, borderRadius: 8, padding: "5px 8px", color: c.color, fontWeight: 800, fontFamily: "inherit", outline: "none", textAlign: "center", fontSize: "0.95em" }} />
+                    <span style={{ color: "#8A8070" }}>%</span>
+                  </span>
+                </div>
+              ))}
+              <div style={{ textAlign: "center", fontSize: "0.82em", fontWeight: 700, color: totalPct === 100 ? "#22C55E" : "#EF4444" }}>
+                {totalPct === 100 ? "100% — perfeito!" : `Total: ${totalPct}% (tem de ser 100%)`}
+              </div>
+            </div>
+            {objectivos.length > 0 && (
+              <button onClick={() => setApagarObjectivos(v => !v)} aria-pressed={apagarObjectivos}
+                style={{ display: "flex", alignItems: "center", gap: 10, width: "100%", background: apagarObjectivos ? "#1A0D0D" : "#0A0A0A", border: `1px solid ${apagarObjectivos ? "#EF4444" : "#222"}`, borderRadius: 12, padding: "12px 14px", cursor: "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 18 }}>
+                <div style={{ width: 22, height: 22, borderRadius: 6, border: `2px solid ${apagarObjectivos ? "#EF4444" : "#444"}`, background: apagarObjectivos ? "#EF4444" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  {apagarObjectivos && <Icone nome="check" size={14} color="#fff" sw={3} />}
+                </div>
+                <span style={{ fontSize: "0.85em", color: "#E8E0D0" }}>Apagar também os meus {objectivos.length} {objectivos.length === 1 ? "objectivo" : "objectivos"} (por omissão ficam)</span>
+              </button>
+            )}
+            <button disabled={!configValida} onClick={() => setPasso("resumo")} style={{ ...S.btn, opacity: configValida ? 1 : 0.4 }}>Ver resumo</button>
+          </>
+        )}
+
+        {passo === "resumo" && (
+          <>
+            <div style={card}>
+              <div style={titulo}>NOVA CONFIGURAÇÃO</div>
+              {[
+                ["Rendimento mensal", fmtKz(sal)],
+                ["Tipo de rendimento", variavel ? "Varia todos os meses" : "Fixo"],
+                ...(comecouAgora ? [["Primeiro pagamento", fmtD(proximoPagamento)]] : [["Último pagamento", fmtD(recEfectiva)], ["Próximo pagamento", fmtD(proximoPagamento)]]),
+              ].map(([k, v]) => (
+                <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 12, fontSize: "0.88em", marginBottom: 6 }}>
+                  <span style={{ color: "#9F9582" }}>{k}</span><span style={{ color: "#F2EBDD", fontWeight: 700, textAlign: "right" }}>{v}</span>
+                </div>
+              ))}
+              <div style={{ height: 1, background: "#1C1C1C", margin: "10px 0" }} />
+              {CATS.map(c => (
+                <div key={c.id} style={{ display: "flex", justifyContent: "space-between", gap: 12, fontSize: "0.88em", marginBottom: 6 }}>
+                  <span style={{ color: c.color, display: "inline-flex", alignItems: "center", gap: 6 }}><Emo e={c.emoji} size={15} color={c.color} /> {c.label} · {numPct(c.id)}%</span>
+                  <span style={{ color: "#F2EBDD", fontWeight: 700 }}>{fmtKz(sal * numPct(c.id) / 100)}</span>
+                </div>
+              ))}
+            </div>
+            <div style={{ ...card, borderColor: "#EF444450" }}>
+              <div style={{ ...titulo, color: "#F87171" }}>VAI SER ELIMINADO</div>
+              {linha(`${nDespesas} ${nDespesas === 1 ? "despesa" : "despesas"}`, false)}
+              {linha(`${nEntradas} ${nEntradas === 1 ? "entrada extra" : "entradas extra"}`, false)}
+              {linha(`${nPeriodos} ${nPeriodos === 1 ? "período fechado" : "períodos fechados"} e os saldos transportados`, false)}
+              {objectivos.length > 0 && (apagarObjectivos ? linha(`${objectivos.length} ${objectivos.length === 1 ? "objectivo" : "objectivos"}`, false) : linha(`Os teus ${objectivos.length} ${objectivos.length === 1 ? "objectivo fica" : "objectivos ficam"}`, true))}
+            </div>
+            <button onClick={() => setPasso("confirmar")} style={S.btn}>Continuar</button>
+            <button onClick={() => setPasso("config")} style={botaoSecundario}>Alterar a configuração</button>
+          </>
+        )}
+
+        {passo === "confirmar" && (
+          <>
+            <div style={{ background: "#1A0D0D", border: "1px solid #EF444450", borderRadius: 16, padding: "16px", marginBottom: 16 }}>
+              <div style={{ fontSize: "1em", fontWeight: 800, color: "#F87171", marginBottom: 8 }}>Última confirmação</div>
+              <div style={{ fontSize: "0.88em", color: "#E8C8C0", lineHeight: 1.6 }}>
+                Vais eliminar <strong>definitivamente</strong> {nDespesas} {nDespesas === 1 ? "despesa" : "despesas"}, {nEntradas} {nEntradas === 1 ? "entrada extra" : "entradas extra"} e {nPeriodos} {nPeriodos === 1 ? "período" : "períodos"} de histórico{apagarObjectivos && objectivos.length > 0 ? `, e os teus ${objectivos.length} ${objectivos.length === 1 ? "objectivo" : "objectivos"}` : ""}. Não é possível desfazer.
+              </div>
+            </div>
+            <div style={S.field}>
+              <label style={S.label}>PARA CONFIRMAR, ESCREVE {FRASE_REINICIO}</label>
+              <input type="text" value={frase} onChange={e => setFrase(e.target.value)} disabled={bloqueadoUI}
+                autoCapitalize="characters" autoComplete="off" autoCorrect="off" spellCheck={false}
+                placeholder={FRASE_REINICIO} aria-label={`Escreve ${FRASE_REINICIO} para confirmar`} style={S.input} />
+            </div>
+            {aviso && <div role="alert" style={{ color: "#EF4444", fontSize: "0.88em", lineHeight: 1.5, marginBottom: 12 }}>{aviso}</div>}
+            <button disabled={!fraseOk || bloqueadoUI} onClick={executar}
+              style={{ ...S.btn, background: "#EF4444", color: "#fff", opacity: fraseOk && !bloqueadoUI ? 1 : 0.4 }}>
+              {aExecutar ? "A recomeçar…" : "Recomeçar agora"}
+            </button>
+            <button disabled={bloqueadoUI} onClick={onVoltar} style={{ ...botaoSecundario, opacity: bloqueadoUI ? 0.4 : 1 }}>Cancelar</button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── GUIAS E NOVIDADES ─────────────────────────────────────────────────────────
+// Sistema central e versionado. Cada guia tem identificador, versão, título, descrição, passos e a
+// funcionalidade a que se refere. O estado de visualização guarda-se em perfis.dados.guiasVisualizados
+// ({ "<guia>": <versão vista> }); o servidor impede que uma gravação antiga o faça recuar.
+// Para um guia novo ou revisto: acrescentar/alterar aqui; subir a "versao" volta a mostrá-lo uma vez.
+//  • alvo: valor de data-guia do elemento real a destacar (se não existir no ecrã, o passo aparece sem destaque);
+//  • ecra: ecrã onde o guia faz sentido (por omissão, o painel). O guia automático só aparece nesse ecrã;
+//  • requer: funcionalidade que tem de estar disponível ("reinicio"): guias de funcionalidades indisponíveis não aparecem.
+const GUIAS = [
+  {
+    id: "calculo-diario", versao: 1, funcionalidade: "limite-diario", ecra: "dashboard", requer: null,
+    titulo: "Quanto podes gastar hoje",
+    descricao: "Como calculamos o número do dia.",
+    passos: [
+      { titulo: "O número de hoje", alvo: "limite-diario",
+        texto: "Este é o valor que podes gastar hoje sem comprometer o resto do período, até ao próximo pagamento." },
+      { titulo: "Só o que é do dia-a-dia",
+        texto: "O cálculo usa apenas o que tens disponível em Necessidades e Qualidade de Vida, dividido pelos dias que faltam até ao próximo pagamento." },
+      { titulo: "O Investimento fica à parte",
+        texto: "O dinheiro do Investimento não entra neste número. Continua a contar no teu saldo total, no histórico e nos gráficos." },
+    ],
+  },
+  {
+    id: "reinicio-financeiro", versao: 1, funcionalidade: "reinicio-financeiro", ecra: null, requer: "reinicio",
+    titulo: "Recomeçar vida financeira",
+    descricao: "Como começar um novo planeamento, do zero.",
+    passos: [
+      { titulo: "Onde encontras", alvo: "nav-settings",
+        texto: "Abre Definições. No grupo «O teu dinheiro» está a opção «Recomeçar vida financeira»." },
+      { titulo: "Quando usar",
+        texto: "Usa quando queres começar um planeamento novo, do zero. Se só mudaste o rendimento, as datas ou as percentagens, usa «Editar os meus dados»: o histórico mantém-se." },
+      { titulo: "O que é eliminado",
+        texto: "As despesas, as entradas extra, o histórico dos períodos e os saldos transportados. Os objectivos só são eliminados se escolheres." },
+      { titulo: "O que fica",
+        texto: "A tua conta, o PIN, a subscrição e o período experimental, os termos aceites, as preferências de notificações, as etiquetas e os guias já vistos." },
+      { titulo: "Confirmação segura",
+        texto: "Antes de apagar, mostramos um resumo e pedimos que escrevas RECOMEÇAR. Só dizemos que está feito depois de o servidor confirmar. Não é possível desfazer." },
+    ],
+  },
+];
+const guiasDisponiveis = ({ reinicioOk }) => GUIAS.filter(g => !g.requer || (g.requer === "reinicio" && reinicioOk));
+const guiaVisto = (visualizados, g) => (Number(visualizados && visualizados[g.id]) || 0) >= g.versao;
+
+// Janela do guia: avançar, voltar, saltar, fechar e concluir. Destaca o elemento real indicado no passo.
+// Fechar, saltar ou concluir contam como «visto» (cada guia aparece sozinho uma vez por utilizador e versão).
+function GuiaPlayer({ guia, onFechar }) {
+  const [passo, setPasso] = useState(0);
+  const [caixa, setCaixa] = useState(null); // posição do elemento destacado (px da janela)
+  const total = guia.passos.length;
+  const p = guia.passos[passo];
+  const ultimo = passo === total - 1;
+  const botaoPrincipal = useRef(null);
+
+  useEffect(() => {
+    let vivo = true;
+    const medir = () => {
+      if (!vivo) return;
+      const el = p.alvo ? document.querySelector(`[data-guia="${p.alvo}"]`) : null;
+      if (!el) { setCaixa(null); return; }
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) { setCaixa(null); return; }
+      setCaixa({ top: r.top, left: r.left, width: r.width, height: r.height });
+    };
+    try {
+      const el = p.alvo ? document.querySelector(`[data-guia="${p.alvo}"]`) : null;
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "auto" });
+    } catch (e) {}
+    medir();
+    const t1 = setTimeout(medir, 120), t2 = setTimeout(medir, 450);
+    window.addEventListener("resize", medir);
+    window.addEventListener("orientationchange", medir);
+    window.addEventListener("scroll", medir, true);
+    return () => {
+      vivo = false; clearTimeout(t1); clearTimeout(t2);
+      window.removeEventListener("resize", medir);
+      window.removeEventListener("orientationchange", medir);
+      window.removeEventListener("scroll", medir, true);
+    };
+  }, [passo, p.alvo]);
+
+  useEffect(() => { if (botaoPrincipal.current) { try { botaoPrincipal.current.focus({ preventScroll: true }); } catch (e) {} } }, [passo]);
+
+  useEffect(() => {
+    const aoTeclar = (e) => {
+      if (e.key === "Escape") onFechar("fechado");
+      else if (e.key === "ArrowRight") setPasso(i => Math.min(total - 1, i + 1));
+      else if (e.key === "ArrowLeft") setPasso(i => Math.max(0, i - 1));
+    };
+    window.addEventListener("keydown", aoTeclar);
+    return () => window.removeEventListener("keydown", aoTeclar);
+  }, [total, onFechar]);
+
+  const folga = 6;
+  const noFundo = caixa && (caixa.top + caixa.height / 2) > (typeof window !== "undefined" ? window.innerHeight : 800) * 0.55;
+  const posCartao = !caixa
+    ? { top: "50%", transform: "translate(-50%, -50%)" }
+    : noFundo
+      ? { top: "calc(16px + env(safe-area-inset-top, 0px))", transform: "translateX(-50%)" }
+      : { bottom: "calc(16px + env(safe-area-inset-bottom, 0px))", transform: "translateX(-50%)" };
+
+  return (
+    <div role="dialog" aria-modal="true" aria-label={guia.titulo} style={{ position: "fixed", inset: 0, zIndex: 1500 }}>
+      {/* Fundo escuro; com destaque, o próprio elemento fica «aceso» através de uma sombra enorme à volta */}
+      {caixa ? (
+        <div aria-hidden="true" style={{ position: "fixed", top: caixa.top - folga, left: caixa.left - folga, width: caixa.width + folga * 2, height: caixa.height + folga * 2,
+          borderRadius: 16, boxShadow: "0 0 0 9999px rgba(0,0,0,0.80)", border: "2px solid #F59E0B", pointerEvents: "none", transition: "all 0.2s ease" }} />
+      ) : (
+        <div aria-hidden="true" style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.80)" }} />
+      )}
+      {/* Bloqueia toques no que está por baixo enquanto o guia está aberto */}
+      <div aria-hidden="true" style={{ position: "fixed", inset: 0 }} />
+      <div style={{ position: "fixed", left: "50%", width: "calc(100% - 32px)", maxWidth: 440, background: "#0F0F0F", border: "1px solid #2A2A2A", borderRadius: 20, padding: "20px 20px 16px", ...posCartao }}>
+        <button onClick={() => onFechar("fechado")} aria-label="Fechar guia"
+          style={{ position: "absolute", top: 10, right: 10, background: "transparent", border: "none", color: "#BDB3A0", cursor: "pointer", padding: 8, fontFamily: "inherit" }}>
+          <Icone nome="x" size={18} />
+        </button>
+        <div style={{ fontSize: "0.72em", fontWeight: 700, letterSpacing: "0.09em", color: "#9F9582", marginBottom: 6 }}>{guia.titulo.toUpperCase()} · {passo + 1} DE {total}</div>
+        <div style={{ fontSize: "1.1em", fontWeight: 800, color: "#F2EBDD", marginBottom: 8, paddingRight: 28 }}>{p.titulo}</div>
+        <p style={{ fontSize: "0.9em", color: "#C8C0B0", lineHeight: 1.6, marginBottom: 16 }}>{p.texto}</p>
+        <div style={{ display: "flex", justifyContent: "center", gap: 6, marginBottom: 14 }} aria-hidden="true">
+          {guia.passos.map((_, i) => <div key={i} style={{ width: i === passo ? 20 : 7, height: 7, borderRadius: 4, background: i === passo ? "#F59E0B" : "#333", transition: "all 0.2s" }} />)}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {!ultimo ? (
+            <button onClick={() => onFechar("saltado")}
+              style={{ background: "transparent", border: "none", color: "#BDB3A0", fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit", padding: "10px 6px" }}>Saltar</button>
+          ) : <span style={{ width: 8 }} />}
+          <span style={{ flex: 1 }} />
+          {passo > 0 && (
+            <button onClick={() => setPasso(i => Math.max(0, i - 1))}
+              style={{ background: "transparent", border: "1px solid #2A2A2A", borderRadius: 12, padding: "11px 16px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit" }}>← Voltar</button>
+          )}
+          <button ref={botaoPrincipal} onClick={() => (ultimo ? onFechar("concluido") : setPasso(i => i + 1))}
+            style={{ background: "#F59E0B", border: "none", borderRadius: 12, padding: "11px 20px", color: "#000", fontWeight: 800, fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit" }}>
+            {ultimo ? "Concluir" : "Seguinte →"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Lista dos guias: permite voltar a ver qualquer guia disponível (Definições → Comunidade e ajuda → Guias e novidades).
+function GuiasScreen({ guias, visualizados, onVer, onBack }) {
+  return (
+    <div style={S.screen}>
+      <div style={S.topBar}>
+        <button onClick={onBack} style={S.backBtn}>← Voltar</button>
+        <div style={S.screenTitle}>Guias e novidades</div>
+        <div style={{ width: 60 }} />
+      </div>
+      <div style={{ padding: "0 16px" }}>
+        <div style={{ fontSize: "0.88em", color: "#BDB3A0", lineHeight: 1.55, marginBottom: 16 }}>
+          Aqui podes voltar a ver os guias da Klaco, quando quiseres.
+        </div>
+        {guias.length === 0 && <div style={{ fontSize: "0.88em", color: "#9F9582" }}>Ainda não há guias disponíveis.</div>}
+        {guias.map(g => {
+          const visto = guiaVisto(visualizados, g);
+          return (
+            <div key={g.id} style={{ background: "#101010", border: "1px solid #1C1C1C", borderRadius: 16, padding: "14px 16px", marginBottom: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
+                <div style={{ fontSize: "0.98em", fontWeight: 800, color: "#F2EBDD" }}>{g.titulo}</div>
+                <span style={{ fontSize: "0.68em", fontWeight: 800, letterSpacing: "0.06em", padding: "3px 9px", borderRadius: 20, background: visto ? "#22C55E20" : "#F59E0B", color: visto ? "#22C55E" : "#1A1203", flexShrink: 0 }}>{visto ? "VISTO" : "NOVO"}</span>
+              </div>
+              <div style={{ fontSize: "0.84em", color: "#BDB3A0", lineHeight: 1.45, marginBottom: 12 }}>{g.descricao}</div>
+              <button onClick={() => onVer(g)} style={{ background: "transparent", border: "1px solid #F59E0B80", borderRadius: 12, padding: "10px 16px", color: "#F59E0B", fontWeight: 700, fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit" }}>
+                {visto ? "Ver de novo" : "Ver guia"}
+              </button>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -3162,7 +3979,7 @@ function BottomNav({ active, onHome, onGoals, onCharts, onSettings }) {
       {tabs.map(t => {
         const on = active === t.id;
         return (
-          <button key={t.id} onClick={t.action} aria-current={on ? "page" : undefined}
+          <button key={t.id} data-guia={`nav-${t.id}`} onClick={t.action} aria-current={on ? "page" : undefined}
             style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 4, padding: "2px 4px 4px", background: "transparent", border: "none", cursor: "pointer", fontFamily: "inherit" }}>
             <span style={{ width: 58, height: 30, borderRadius: 15, display: "flex", alignItems: "center", justifyContent: "center", background: on ? "rgba(245,158,11,0.16)" : "transparent", color: on ? "#F59E0B" : "#A39A88", transition: "background 0.15s" }}>
               <Icone nome={t.icone} size={23} sw={1.9} />
@@ -3884,79 +4701,6 @@ function ConfirmarSalarioModal({ salarioAnterior, onConfirmar }) {
   );
 }
 
-function InstalarAppModal({ deferredPrompt, onInstalado, onFechar }) {
-  const [vista, setVista] = useState("escolha"); // escolha | iphone
-
-  const instalarAndroid = async () => {
-    if (deferredPrompt) {
-      deferredPrompt.prompt();
-      try {
-        const res = await deferredPrompt.userChoice;
-        if (res && res.outcome === "accepted") { onInstalado(); return; }
-      } catch (e) {}
-      onFechar();
-    } else {
-      // Sem evento de instalação disponível (ex.: já instalada, ou navegador sem suporte)
-      onFechar();
-    }
-  };
-
-  // ── Ecrã da instrução do iPhone ──
-  if (vista === "iphone") {
-    return (
-      <div style={S.modalOverlay}>
-        <div style={S.modalCard}>
-          <button onClick={() => setVista("escolha")}
-            style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginBottom: 14, padding: 0 }}>
-            ‹ Voltar
-          </button>
-          <div style={{ ...S.logo, fontSize: "1.15em", textAlign: "center", marginBottom: 16 }}>Instalar no iPhone</div>
-          <div style={{ background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: 14, padding: "16px 18px", marginBottom: 18 }}>
-            <div style={{ fontSize: "0.84em", color: "#C8C0B0", lineHeight: 1.7, display: "flex", flexDirection: "column", gap: 10 }}>
-              <div>1. Toca em <strong style={{ color: "#F59E0B" }}>Partilhar</strong> (o quadrado com a seta <Icone nome="share" size={15} style={{ margin: "0 2px" }} />, na barra de baixo do Safari).</div>
-              <div>2. Desce e escolhe <strong style={{ color: "#F59E0B" }}>“Adicionar ao ecrã principal”</strong>.</div>
-              <div>3. Toca em <strong style={{ color: "#F59E0B" }}>Adicionar</strong>. Pronto!</div>
-            </div>
-          </div>
-          <button onClick={onFechar}
-            style={{ width: "100%", background: "transparent", border: "none", color: "#8A8070", fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>
-            Já percebi
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // ── Ecrã de escolha (dois botões) ──
-  return (
-    <div style={S.modalOverlay}>
-      <div style={S.modalCard}>
-        <div style={{ textAlign: "center", marginBottom: 12 }}><Icone nome="phone" size={44} color="#F59E0B" /></div>
-        <div style={{ ...S.logo, fontSize: "1.15em", textAlign: "center", marginBottom: 10 }}>
-          Leva a Klaco contigo
-        </div>
-        <p style={{ fontSize: "0.9em", color: "#A09880", lineHeight: 1.6, textAlign: "center", marginBottom: 22 }}>
-          Instala a Klaco no teu telemóvel e abre-a com um toque, como qualquer app — sem ir ao navegador. Escolhe o teu telemóvel:
-        </p>
-
-        <button onClick={instalarAndroid}
-          style={{ width: "100%", background: "#F59E0B", border: "none", borderRadius: 14, padding: "15px", color: "#000", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-          Instalar no Android
-        </button>
-        <button onClick={() => setVista("iphone")}
-          style={{ width: "100%", background: "#0D0D0D", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 }}>
-           Instalar no iPhone
-        </button>
-
-        <button onClick={onFechar}
-          style={{ width: "100%", background: "transparent", border: "none", color: "#8A8070", fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit", marginTop: 4 }}>
-          Agora não
-        </button>
-      </div>
-    </div>
-  );
-}
-
 // ── CONVITE A PARTILHAR NO INSTAGRAM — aparece só para quem dá 4 ou 5 estrelas ──
 function PartilharInstagramModal({ onFechar }) {
   const [copiado, setCopiado] = useState(false);
@@ -4140,7 +4884,6 @@ const INIT = {
   planoEscolhido: "anual",    // plano que escolheu no ecrã de pagamento
   rendimentoVariavel: false,  // true se o salário muda de mês para mês
   periodoSalarioConfirmado: null, // qual dataRecebimento já teve o salário confirmado
-  appInstalada: false,        // a pessoa já instalou a app (PWA)?
   pin: null,                  // PIN de 4 dígitos (proteção local do acesso)
   biometriaAtiva: false,      // a pessoa ativou entrar por biometria?
   estadoConta: "trial",       // estado no servidor: trial | ativo | expirado
@@ -4148,8 +4891,8 @@ const INIT = {
   acessoAte: null,            // data até quando o acesso pago é válido
   planoAtivo: null,           // mensal | anual (quando pago)
   parabensPagamentoVisto: false, // já mostrou o "Parabéns, tens acesso"?
-  instalarPedidos: 0,         // quantas vezes já mostrámos o convite para instalar
-  aberturas: 0,               // número de vezes que abriu a app (para o timing do lembrete)
+  revisaoFinanceira: 0,       // revisão financeira conhecida (vem do servidor; protege contra gravações antigas)
+  guiasVisualizados: {},      // guias e novidades já vistos: { "<guia>": <versão vista> }
 };
 
 // ── PAINEL DE ADMINISTRAÇÃO ────────────────────────────────────────────────────
@@ -4398,17 +5141,9 @@ function AdminScreen({ onBack }) {
 }
 
 export default function App() {
-  // Lê o estado guardado no aparelho (memória entre sessões no mesmo dispositivo).
-  // localStorage serve de CACHE offline; a fonte de verdade é o Supabase (perfis.dados).
-  const carregarEstado = () => {
-    try {
-      const guardado = window.localStorage.getItem("klaco_state");
-      if (guardado) return { ...INIT, ...JSON.parse(guardado) };
-    } catch (e) {}
-    return INIT;
-  };
-
-  const [state, setState] = useState(carregarEstado);
+  // O estado começa vazio: o cache local só é lido depois de se saber quem é o utilizador autenticado
+  // (klaco_state:<userId>) e nunca antes de o perfil ser lido do servidor, que é a fonte oficial.
+  const [state, setState] = useState(INIT);
   const [screen, setScreen] = useState("auth");
   const [userId, setUserId] = useState(null);       // id do utilizador autenticado (Supabase)
   const [aCarregar, setACarregar] = useState(true); // a verificar sessão ao arrancar
@@ -4428,16 +5163,104 @@ export default function App() {
   const [mostrarNotificacoes, setMostrarNotificacoes] = useState(false);
   const lembretesExecutadosPara = useRef(null); // userId para o qual gerar-lembretes já correu nesta sessão
   const saveTimer = useRef(null);
+  const gravarRef = useRef(null);                   // gravarEstado (a gravação automática usa sempre a versão actual)
+  const userIdRef = useRef(null);                   // utilizador actual (para validar respostas assíncronas)
+  const sessaoId = useRef(0);                       // muda a cada troca/fim de sessão: respostas de sessões anteriores são ignoradas
+  const gravacaoEmCurso = useRef(null);             // gravação em curso (no máximo uma de cada vez nesta sessão)
+  const reinicioPendenteRef = useRef(null);         // reinício por confirmar (registo de lerReinicioPendente): gravações suspensas
+  const conflitoRef = useRef(false);                // KL001: gravações desactualizadas suspensas até o perfil ser lido de novo
+  const conflitoTimer = useRef(null);
+  const tratarConflitoRef = useRef(null);
+  const cargaRef = useRef(false);                   // o próximo estado vem do servidor (cache marcado como sincronizado)
+  const sincRef = useRef(null);                     // último estado confirmado pelo servidor
+  const [reinicioPendente, setReinicioPendente] = useState(null);
+  const reinicioEmCurso = useRef(null);             // operação financeira a decorrer (token da sessão): pára a gravação automática
+  const [tickGravar, setTickGravar] = useState(0);  // volta a agendar a gravação quando o reinício termina
+  const estadoActualRef = useRef(null);             // estado mais recente (para gravar antes do reinício)
+  const recarregarRef = useRef(null);               // recarregarDoServidor (a gravação automática não depende dele)
+  const [reinicioOk, setReinicioOk] = useState(false); // o servidor diz que «Recomeçar vida financeira» está disponível
   // SÓ permitir gravar em perfis.dados DEPOIS de o perfil ter sido carregado do Supabase.
   // Isto impede que o estado inicial vazio sobrescreva (apague) os dados já guardados.
   const podeGravar = useRef(false);
+  const [perfilFalhou, setPerfilFalhou] = useState(null); // {login, email} se o perfil não pôde ser lido: nova tentativa
+  const [aTentarPerfil, setATentarPerfil] = useState(false);
+  const tentarPerfilRef = useRef(null);
+  const [perfilLido, setPerfilLido] = useState(false); // o perfil foi lido do servidor (condição para mostrar os guias)
   // 1.ª despesa / 1.º rendimento adicional desta sessão, à espera de a gravação ser confirmada.
   const metricasPendentes = useRef({ uid: null, gasto: false, rendimento: false });
 
-  // Cache local imediato (offline) sempre que o estado muda.
+  estadoActualRef.current = state;
+  userIdRef.current = userId;
+
+  // Cada mudança de utilizador (entrar, sair, trocar de conta) abre uma sessão nova: tudo o que ficou a meio na
+  // anterior (gravações, guias, verificações) deixa de poder alterar o estado.
   useEffect(() => {
-    try { window.localStorage.setItem("klaco_state", JSON.stringify(state)); } catch (e) {}
-  }, [state]);
+    sessaoId.current += 1;
+    setGuiasSessao({});
+    if (guiasPendentes.current.uid && guiasPendentes.current.uid !== userId) {
+      guiasPendentes.current = { uid: null, itens: {} };
+      if (guiasTimer.current) { clearTimeout(guiasTimer.current); guiasTimer.current = null; }
+    }
+  }, [userId]);
+
+  // Gravação única e em fila: nunca há duas gravações em simultâneo nesta sessão. Devolve { r, sessao }, com r =
+  // true | false | "conflito" | "suspenso" (reinício em curso/por confirmar) | "sessao" (a sessão mudou).
+  const gravarEstado = async (estado, { proprio = false } = {}) => {
+    const uid = userId; const sessao = sessaoId.current;
+    while (gravacaoEmCurso.current) { try { await gravacaoEmCurso.current; } catch (e) {} }
+    if (sessao !== sessaoId.current || uid !== userIdRef.current) return { r: "sessao", sessao };
+    if (!proprio && (reinicioEmCurso.current || reinicioPendenteRef.current || conflitoRef.current)) return { r: "suspenso", sessao };
+    const p = guardarDados(uid, estado);
+    gravacaoEmCurso.current = p;
+    try { return { r: await p, sessao }; }
+    finally { if (gravacaoEmCurso.current === p) gravacaoEmCurso.current = null; }
+  };
+  gravarRef.current = gravarEstado;
+  const esperarGravacoes = async () => {
+    while (gravacaoEmCurso.current) { try { await gravacaoEmCurso.current; } catch (e) {} }
+  };
+
+  // Cache local imediato (offline) sempre que o estado muda.
+  // Cache por utilizador: só depois de o perfil dessa conta ser lido; o objecto leva dono, dados, revisão e estado de
+  // sincronização (sincronizado = o estado é o que o servidor confirmou).
+  useEffect(() => {
+    if (!userId || !perfilLido) return;
+    if (cargaRef.current) { sincRef.current = state; cargaRef.current = false; }
+    escreverCache(userId, state, sincRef.current === state);
+  }, [state, userId, perfilLido]);
+
+  // Recarrega do servidor os dados desta conta e substitui o estado local por eles (sem reenviar nada).
+  // Usado quando o servidor recusa uma gravação por dados desactualizados.
+  const recarregarDoServidor = async () => {
+    if (!userId) return false;
+    const uid = userId; const sessao = sessaoId.current;
+    const perfil = await carregarPerfil(uid);
+    if (!perfil || sessao !== sessaoId.current || uid !== userIdRef.current) return false; // resposta de outra sessão: ignorada
+    const dados = perfil.dados && typeof perfil.dados === "object" ? perfil.dados : {};
+    cargaRef.current = true; // estado vindo do servidor → cache sincronizado
+    setState(prev => estadoDoServidor(prev, perfil, dados, infoAssinatura(perfil), {}));
+    return true;
+  };
+  recarregarRef.current = recarregarDoServidor;
+
+  // KL001 (dados desactualizados): as gravações ficam SUSPENSAS (nada do estado antigo é reenviado, nem com a revisão
+  // nova) até o perfil ser lido de novo do servidor. Se a leitura falhar, repete-se sozinha; só então se retoma.
+  const tratarConflito = () => {
+    if (conflitoRef.current) return;
+    conflitoRef.current = true;
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    const uid = userId; const sessao = sessaoId.current;
+    const tentar = async () => {
+      conflitoTimer.current = null;
+      if (sessao !== sessaoId.current || uid !== userIdRef.current) { conflitoRef.current = false; return; }
+      const ok = await recarregarDoServidor();
+      if (sessao !== sessaoId.current || uid !== userIdRef.current) { conflitoRef.current = false; return; }
+      if (ok) { conflitoRef.current = false; setTickGravar(t => t + 1); }
+      else conflitoTimer.current = setTimeout(tentar, 10000);
+    };
+    tentar();
+  };
+  tratarConflitoRef.current = tratarConflito;
 
   // Ao arrancar: verificar se há sessão ativa e carregar o perfil do Supabase.
   useEffect(() => {
@@ -4446,13 +5269,8 @@ export default function App() {
     const ecrasRestauraveis = ["dashboard", "goals", "charts", "settings", "convite", "editarDados", "todasDespesas", "todasEntradas", "etiquetas"];
     let ecraGuardado = null;
     try { ecraGuardado = window.sessionStorage.getItem("klaco_screen"); } catch (e) {}
-    // Lê o "setup" diretamente do cache local (não do state do closure, que fica congelado
-    // na primeira renderização). Assim as decisões de navegação usam o valor atual do cache.
-    let setupEmCache = false;
-    try {
-      const guardado = window.localStorage.getItem("klaco_state");
-      if (guardado) setupEmCache = !!JSON.parse(guardado)?.setup;
-    } catch (e) {}
+    preservarCacheLegado(); // cache antigo sem proprietário: guardado à parte, nunca recuperado
+    let uidSessao = null;
 
     // Decide o ecrã final quando o utilizador tem setup completo:
     // restaura o ecrã onde estava (se for seguro), senão vai ao dashboard.
@@ -4466,16 +5284,23 @@ export default function App() {
       try {
         const { data: { session } } = await supabase.auth.getSession();
         if (session?.user && vivo) {
+          uidSessao = session.user.id;
           setUserId(session.user.id);
           const perfil = await carregarPerfil(session.user.id);
+          // A sessão pode ter mudado enquanto o perfil era lido (troca de conta noutro separador): ignora a resposta.
+          if (vivo && userIdRef.current && userIdRef.current !== session.user.id) return;
           if (perfil && vivo) {
+            const uidPerfil = session.user.id;
+            const cacheDono = lerCache(uidPerfil); // cache desta conta (com proprietário verificável), ou null
+            preservarNaoSincronizado(uidPerfil);   // alterações locais por sincronizar ficam à parte, nunca sobrescritas
             const ehAdmin = perfil.is_admin === true;
             setIsAdmin(ehAdmin);
             const contaInfo = infoAssinatura(perfil);
             const dados = perfil.dados && Object.keys(perfil.dados).length ? perfil.dados : null;
             if (dados) {
               // perfil.nome (coluna oficial) tem prioridade sobre o nome em dados/cache.
-              setState(prev => ({ ...INIT, ...prev, ...dados, ...contaInfo, ...(perfil.nome ? { nome: perfil.nome } : {}), email: perfil.email || prev.email }));
+              cargaRef.current = true; // estado vindo do servidor → cache sincronizado
+              setState(prev => estadoDoServidor(null, perfil, dados, contaInfo, { conta: true, ...(perfil.email || session.user.email ? { email: perfil.email || session.user.email } : {}) }));
               if (dados.setup) {
                 // Tem setup: restaura o ecrã onde estava (validado), com PIN se aplicável
                 if (dados.pin) { setBloqueado(true); setScreen(decidirEcraComSetup(ehAdmin)); }
@@ -4483,23 +5308,32 @@ export default function App() {
               } else {
                 setScreen("setup");
               }
+            } else if (cacheDono && cacheDono.dados.setup && cacheDono.revisao === revisaoDoPerfil(perfil).revisaoFinanceira) {
+              // Sem dados no servidor, mas existe cache DESTA conta (proprietário verificado) da mesma revisão
+              // financeira: não há histórico apagado para restaurar e pode ser a única cópia dos dados desta conta.
+              setState(() => ({ ...INIT, ...cacheDono.dados, ...contaInfo, ...revisaoDoPerfil(perfil), conta: true }));
+              setScreen(decidirEcraComSetup(ehAdmin));
             } else {
-              setState(prev => ({ ...prev, ...contaInfo }));
-              // Sem dados no servidor: só vai a setup se realmente não houver setup em cache.
-              // Lê o setup do cache local diretamente (não do state do closure, que pode estar stale).
-              setScreen(setupEmCache ? decidirEcraComSetup(ehAdmin) : "setup");
+              // Sem dados no servidor e sem cache desta conta (sem proprietário, de outra conta ou de outra revisão):
+              // nunca preenche o perfil. Nada é apagado nem enviado.
+              cargaRef.current = true;
+              setState(prev => estadoDoServidor(null, perfil, null, contaInfo, { conta: true, ...(perfil.email || session.user.email ? { email: perfil.email || session.user.email } : {}) }));
+              setScreen("setup");
             }
+            restaurarReinicioPendente(uidPerfil);
+            podeGravar.current = true; // perfil lido do servidor → seguro gravar
+            setPerfilLido(true);
           } else if (vivo) {
-            // Perfil não veio (pode ser erro temporário): não forçar setup se há cache com setup
-            setScreen(setupEmCache ? "dashboard" : "setup");
+            // O perfil NÃO foi lido: não se mostra nem se grava nada com o cache (nunca substitui o servidor) e
+            // a app oferece nova tentativa (ecrã «Não foi possível carregar os teus dados»).
+            setPerfilFalhou({ login: false, email: null });
           }
-          if (vivo) podeGravar.current = true;
         }
         // Sem sessão: fica em "auth" (o valor inicial). Não força nada.
       } catch (e) {
         console.error("sessão:", e);
-        // Erro a carregar: não navegar arbitrariamente. Se há cache com setup, mantém dashboard.
-        if (vivo && setupEmCache) setScreen("dashboard");
+        // Erro a carregar com sessão: não se usa o cache; oferece nova tentativa.
+        if (vivo && uidSessao) setPerfilFalhou({ login: false, email: null });
       }
       finally { if (vivo) { setACarregar(false); setAuthReady(true); } }
     })();
@@ -4553,15 +5387,31 @@ export default function App() {
   // Guardar o estado no Supabase, com debounce (evita gravar a cada tecla).
   // Só grava depois de o perfil ter sido carregado (podeGravar), para nunca
   // sobrescrever perfis.dados com um estado inicial vazio.
+  // Se o servidor recusar por dados desactualizados ("conflito": reinício financeiro feito entretanto,
+  // por exemplo noutro aparelho), a app recarrega os dados do servidor e NÃO reenvia o estado antigo.
+  // Durante um reinício em curso não se grava (o reinício trata de gravar e de actualizar o estado).
   useEffect(() => {
-    if (!userId || !podeGravar.current) return;
+    if (!userId || !podeGravar.current || reinicioEmCurso.current || reinicioPendenteRef.current || conflitoRef.current) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
-      const guardou = await guardarDados(userId, state);
-      if (guardou) confirmarMetricas(metricasPendentes.current, userId, state);
+      saveTimer.current = null;
+      if (reinicioEmCurso.current || reinicioPendenteRef.current || conflitoRef.current) return;
+      const { r: guardou, sessao } = await gravarRef.current(state);
+      // Resposta de uma sessão anterior, ou reinício iniciado entretanto: não altera nada.
+      if (sessao !== sessaoId.current || guardou === "sessao" || guardou === "suspenso") return;
+      if (guardou === true) {
+        confirmarMetricas(metricasPendentes.current, userId, state);
+        sincRef.current = state; // este estado está confirmado no servidor
+        if (estadoActualRef.current === state) escreverCache(userId, state, true);
+      }
+      else if (guardou === "conflito") { if (tratarConflitoRef.current) tratarConflitoRef.current(); }
+      else if (guardou === false) {
+        // Falhou (rede, sessão, nenhuma linha actualizada): nada ficou gravado. Volta a tentar mais tarde.
+        saveTimer.current = setTimeout(() => setTickGravar(t => t + 1), 20000);
+      }
     }, 1200);
-    return () => { if (saveTimer.current) clearTimeout(saveTimer.current); };
-  }, [state, userId]);
+    return () => { if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; } };
+  }, [state, userId, tickGravar]);
 
   // Acumulação automática dos objectivos: uma vez por período, soma a poupança mensal.
   // O identificador do período é a data de recebimento em vigor. Cada objectivo guarda
@@ -4638,6 +5488,61 @@ export default function App() {
     setState(prev => ({ ...prev, notifLembrete: lembrete, notifNovidades: novidades, notifPerguntado: true }));
   };
 
+  // Reinício por confirmar (registado antes da RPC): depois de um refresh, suspende as gravações e abre o ecrã do
+  // reinício, que confirma no servidor com o MESMO identificador e a MESMA revisão.
+  const restaurarReinicioPendente = (uid) => {
+    const r = lerReinicioPendente(uid);
+    if (!r) return;
+    reinicioPendenteRef.current = r;
+    setReinicioPendente(r);
+    setScreen("reiniciar");
+  };
+  // Só descarta a operação pendente se o proprietário e o UUID da operação corresponderem.
+  const descartarReinicioPendente = (uid, operacaoId) => {
+    limparReinicioPendente(uid, operacaoId);
+    const r = reinicioPendenteRef.current;
+    if (r && r.userId === uid && r.operacaoId === operacaoId) { reinicioPendenteRef.current = null; setReinicioPendente(null); }
+  };
+
+  // Aplica ao estado o perfil lido do servidor (só chamada depois de uma leitura bem-sucedida) e só então
+  // activa a gravação automática.
+  const aplicarPerfil = (perfil, { login, email }) => {
+    const ehAdmin = perfil.is_admin === true;
+    setIsAdmin(ehAdmin);
+    const contaInfo = infoAssinatura(perfil);
+    const dados = perfil.dados && Object.keys(perfil.dados).length ? perfil.dados : null;
+    preservarNaoSincronizado(perfil.id || userId); // alterações locais por sincronizar ficam à parte
+    cargaRef.current = true;                       // estado vindo do servidor → cache sincronizado
+    // Sem "prev": nada do estado/cache anterior (possivelmente de outra conta) passa para esta conta.
+    setState(() => estadoDoServidor(null, perfil, dados, contaInfo, { conta: true, ...(login ? { email } : (perfil.email ? { email: perfil.email } : {})) }));
+    if (dados && dados.setup) {
+      if (!login && dados.pin) setBloqueado(true);
+      setScreen("dashboard");
+    } else {
+      setScreen("setup");
+    }
+    restaurarReinicioPendente(perfil.id || userId);
+    podeGravar.current = true; // perfil lido → seguro gravar
+    setPerfilLido(true);
+    setPerfilFalhou(null);
+  };
+  const tentarPerfilDeNovo = async () => {
+    if (!userId || !perfilFalhou || aTentarPerfil) return;
+    setATentarPerfil(true);
+    const uid = userId;
+    try {
+      const perfil = await carregarPerfil(uid);
+      if (perfil && uid === userIdRef.current && perfil.id === uid) aplicarPerfil(perfil, perfilFalhou); // outra sessão: ignorada
+    } finally { if (uid === userIdRef.current) setATentarPerfil(false); }
+  };
+  tentarPerfilRef.current = tentarPerfilDeNovo;
+  // Enquanto o perfil não for lido, tenta de novo sozinha (a gravação continua desligada).
+  useEffect(() => {
+    if (!perfilFalhou || !userId) return;
+    const t = setInterval(() => { if (tentarPerfilRef.current) tentarPerfilRef.current(); }, 15000);
+    return () => clearInterval(t);
+  }, [perfilFalhou, userId]);
+
   const handleAuth = async (email, user) => {
     if (user?.id) {
       setUserId(user.id);
@@ -4648,22 +5553,17 @@ export default function App() {
         const ref = new URLSearchParams(window.location.search).get("ref");
         if (ref) await guardarRefConvite(user.id, ref);
       } catch (e) {}
-      // Carregar perfil (caso já exista de um login anterior)
+      // Carregar perfil (caso já exista de um login anterior). Se não for possível ler o servidor, NÃO se activa a
+      // gravação nem se usam valores por omissão ou cache: mostra-se «Não foi possível carregar» com nova tentativa.
       const perfil = await carregarPerfil(user.id);
-      if (perfil) setIsAdmin(perfil.is_admin === true);
-      // Campos da assinatura (estado/acesso_ate/plano) vindos diretamente da tabela perfis
-      const contaInfo = infoAssinatura(perfil);
-      const dados = perfil?.dados && Object.keys(perfil.dados).length ? perfil.dados : null;
-      if (dados) {
-        setState(prev => ({ ...INIT, ...prev, ...dados, ...contaInfo, ...(perfil.nome ? { nome: perfil.nome } : {}), conta: true, email }));
-        setScreen(dados.setup ? "dashboard" : "setup");
-        podeGravar.current = true; // perfil lido → seguro gravar
-        return;
+      // A sessão pode ter terminado ou mudado enquanto o perfil era lido: a resposta não pode afectar outra sessão.
+      let aindaEstaSessao = !(userIdRef.current && userIdRef.current !== user.id);
+      if (aindaEstaSessao) {
+        try { const { data: { session: sAtual } } = await supabase.auth.getSession(); aindaEstaSessao = sAtual?.user?.id === user.id; } catch (e) { aindaEstaSessao = false; }
       }
-      // Sem dados financeiros ainda, mas preserva o estado da assinatura do servidor
-      setState(prev => ({ ...prev, ...contaInfo, conta: true, email }));
-      podeGravar.current = true; // conta nova, sem dados a apagar → seguro gravar
-      setScreen("setup");
+      if (!aindaEstaSessao) return;
+      if (!perfil) { setPerfilFalhou({ login: true, email }); return; }
+      aplicarPerfil(perfil, { login: true, email });
       return;
     }
     setState(prev => ({ ...prev, conta: true, email }));
@@ -4672,11 +5572,23 @@ export default function App() {
 
   // Limpeza local ao terminar a sessão (não chama o Supabase): estado, cache e ecrã de login.
   const limparSessaoLocal = () => {
+    const uidSaida = userIdRef.current;
+    preservarNaoSincronizado(uidSaida); // alterações por sincronizar ficam à parte antes de o cache desta conta sair
     podeGravar.current = false;
+    sessaoId.current += 1; // respostas pendentes desta sessão passam a ser ignoradas
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    if (conflitoTimer.current) { clearTimeout(conflitoTimer.current); conflitoTimer.current = null; }
+    conflitoRef.current = false; reinicioEmCurso.current = null; cargaRef.current = false; sincRef.current = null;
+    // O reinício por confirmar fica guardado em localStorage (klaco_reinicio_pendente:<userId>) e volta com a conta.
+    reinicioPendenteRef.current = null; setReinicioPendente(null);
+    setPerfilLido(false); setPerfilFalhou(null);
     metricasPendentes.current = { uid: null, gasto: false, rendimento: false };
     setNotificacoes([]); setMostrarNotificacoes(false);
+    setGuiaAtivo(null); guiaAutoMostrado.current = false; setReinicioOk(false);
+    setGuiasSessao({}); guiasPendentes.current = { uid: null, itens: {} };
+    if (guiasTimer.current) { clearTimeout(guiasTimer.current); guiasTimer.current = null; }
     setUserId(null);
-    try { window.localStorage.removeItem("klaco_state"); } catch (e) {}
+    try { if (uidSaida && !cacheProtegido.has(uidSaida)) window.localStorage.removeItem(chaveCache(uidSaida)); } catch (e) {}
     setState(INIT);
     setScreen("auth");
   };
@@ -4752,28 +5664,136 @@ export default function App() {
     setBloqueado(false);
   };
 
+  // Valida, depois de cada await, que a sessão e o utilizador continuam os mesmos (também nos blocos finally).
+  const mesmaSessao = (uid, sessao) => sessao === sessaoId.current && uid === userIdRef.current;
+
   const handleSettingsSave = async (data) => {
-    // O nome é persistido no Supabase ANTES de atualizar o ecrã (Supabase = fonte oficial).
-    // Só atualiza o estado visual depois de o banco confirmar o UPDATE.
-    if (data?.nome && userId) {
-      const r = await guardarNome(userId, data.nome);
-      if (!r.ok) {
-        // Falhou a gravação no banco: não atualiza o visual com um valor que não persistiu.
-        alert("Não foi possível guardar o nome. Verifica a ligação e tenta de novo.");
-        return;
-      }
+    if (!userId) return { ok: false };
+    if (reinicioPendenteRef.current) {
+      alert("Há um reinício financeiro por confirmar. Confirma-o primeiro (Definições → Recomeçar vida financeira) antes de alterares os dados.");
+      return { ok: false };
     }
-    setState(prev => ({ ...prev, ...data }));
-    setScreen("dashboard");
+    if (reinicioEmCurso.current || conflitoRef.current) return { ok: false };
+    // A gravação automática e outras operações pausam enquanto isto decorre; gravações em curso terminam primeiro.
+    const meu = { tipo: "edicao" };
+    reinicioEmCurso.current = meu;
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    const uid = userId; const sessao = sessaoId.current;
+    try {
+      await esperarGravacoes();
+      if (!mesmaSessao(uid, sessao)) return { ok: false };
+      // O nome é persistido no Supabase ANTES de atualizar o ecrã (Supabase = fonte oficial).
+      if (data?.nome) {
+        const rn = await guardarNome(uid, data.nome);
+        if (!mesmaSessao(uid, sessao)) return { ok: false };
+        if (!rn.ok) {
+          alert("Não foi possível guardar o nome. Verifica a ligação e tenta de novo.");
+          return { ok: false };
+        }
+      }
+      // Rendimento, percentagens e datas: gravam-se JÁ no servidor e só depois a app mostra sucesso e actualiza o ecrã.
+      const novo = aplicarEdicaoDados(estadoActualRef.current || state, data);
+      const { r, sessao: sg } = await gravarEstado(novo, { proprio: true });
+      if (r === "sessao" || sg !== sessaoId.current || !mesmaSessao(uid, sessao)) return { ok: false }; // resposta de outra sessão: ignorada
+      if (r === true) {
+        setState(prev => aplicarEdicaoDados(prev, data));
+        setScreen("dashboard");
+        return { ok: true };
+      }
+      if (r === "conflito") {
+        alert("Os teus dados foram alterados noutro aparelho ou versão da app. Vamos carregar o que está guardado; confirma e altera de novo, se for preciso.");
+        if (tratarConflitoRef.current) tratarConflitoRef.current();
+        setScreen("dashboard");
+        return { ok: false, conflito: true };
+      }
+      alert("Não foi possível guardar as alterações. Verifica a ligação e tenta de novo.");
+      return { ok: false };
+    } finally {
+      // Só liberta se este bloco ainda é o dono da operação e a sessão não mudou.
+      if (reinicioEmCurso.current === meu) reinicioEmCurso.current = null;
+      if (mesmaSessao(uid, sessao)) setTickGravar(t => t + 1);
+    }
+  };
+
+  // ── Recomeçar vida financeira ─────────────────────────────────────────────────────────────────
+  // Só o servidor confirma. Antes de começar: cancela a gravação automática ainda não iniciada e ESPERA pelas que
+  // estão em curso (nunca se envia um estado antigo depois do reinício). Não grava o estado completo antes: a RPC
+  // trabalha sobre os dados do servidor, com a linha bloqueada. A operação é registada e CONFIRMADA em localStorage
+  // (klaco_reinicio_pendente:<userId>) ANTES da RPC; se o armazenamento falhar, o reinício não é executado. Enquanto o
+  // resultado for incerto, as gravações financeiras ficam suspensas e a operação original (mesmo identificador, mesma
+  // revisão, mesma configuração) é a única que pode ser confirmada ou repetida. Nunca se repete sozinho.
+  const handleReiniciar = async ({ operacao, config, apagarObjectivos }) => {
+    if (!userId) return { estado: "erro_gravacao" };
+    if (reinicioEmCurso.current) return { estado: "em_curso" };
+    const pend = reinicioPendenteRef.current;
+    if (pend && (pend.operacaoId !== operacao || pend.userId !== userId)) return { estado: "recusado", codigo: "reinicio_pendente" }; // nunca uma operação nova com outra por confirmar
+    if (conflitoRef.current) return { estado: "recusado", codigo: "dados_a_actualizar" };
+    const meu = { tipo: "reinicio" };
+    reinicioEmCurso.current = meu;
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    const uid = userId; const sessao = sessaoId.current;
+    try {
+      await esperarGravacoes();
+      if (!mesmaSessao(uid, sessao)) return { estado: "recusado", codigo: "sessao_alterada" };
+      let reg = pend;
+      if (!reg) {
+        reg = guardarReinicioPendente(uid, {
+          operacaoId: operacao, revisaoEsperada: (estadoActualRef.current || state).revisaoFinanceira || 0,
+          apagarObjectivos: !!apagarObjectivos, config,
+        });
+        // Sem confirmação de que ficou guardado, NÃO se executa uma operação destrutiva.
+        if (!reg) return { estado: "recusado", codigo: "armazenamento_falhou" };
+        reinicioPendenteRef.current = reg; setReinicioPendente(reg);
+      }
+      const r = await executarReinicioFinanceiro({ operacao: reg.operacaoId, revisao: Number(reg.revisaoEsperada) || 0, apagarObjectivos: reg.apagarObjectivos, config: reg.config });
+      // Primeiro a sessão: uma resposta de outra sessão é ignorada e o registo pendente fica preservado.
+      if (!mesmaSessao(uid, sessao)) return { estado: "recusado", codigo: "sessao_alterada" };
+      // Só um resultado definitivo apaga o registo (e só se proprietário e UUID corresponderem); incerto mantém-no.
+      if (r.estado !== "incerto") descartarReinicioPendente(uid, reg.operacaoId);
+      if (r.estado === "ok") {
+        metricasPendentes.current = { uid, gasto: false, rendimento: false };
+        cargaRef.current = true; // estado devolvido pelo servidor → cache sincronizado
+        setState(prev => aplicarReinicioLocal(prev, r.dados, r.revisao));
+        setConfirmacaoAdiada(false);
+      } else if (r.estado === "conflito") {
+        if (tratarConflitoRef.current) tratarConflitoRef.current();
+      }
+      return r;
+    } finally {
+      if (reinicioEmCurso.current === meu) reinicioEmCurso.current = null;
+      if (mesmaSessao(uid, sessao)) setTickGravar(t => t + 1);
+    }
+  };
+  // Resultado incerto: consulta o servidor (perfis.dados.ultimoReinicio.id). Uma consulta que ainda não mostra o
+  // identificador NÃO prova que a operação falhou (pode ainda estar a terminar): as gravações continuam suspensas.
+  const handleVerificarReinicio = async (operacao, revisaoAntes) => {
+    if (!userId) return { estado: "incerto" };
+    const uid = userId; const sessao = sessaoId.current;
+    const c = await consultarResultadoReinicio(uid, operacao, revisaoAntes);
+    if (!mesmaSessao(uid, sessao)) return { estado: "incerto" };
+    if (!c) return { estado: "incerto" };
+    if (c.aplicado) {
+      descartarReinicioPendente(uid, operacao);
+      metricasPendentes.current = { uid, gasto: false, rendimento: false };
+      cargaRef.current = true;
+      setState(prev => aplicarReinicioLocal(prev, c.dados, c.revisao));
+      setConfirmacaoAdiada(false);
+      return { estado: "ok" };
+    }
+    if (c.mudou) { descartarReinicioPendente(uid, operacao); await recarregarDoServidor(); return { estado: "conflito" }; }
+    return { estado: "nao_aplicado" };
   };
 
   const handleAddExpense = (expense, guardarEtiqueta) => {
-    const isPrimeiraDespesa = state.despesas.length === 0;
+    // «Primeira despesa»: nunca depois de um reinício financeiro (as listas ficam vazias, a conta não é nova).
+    // gastoJaRegistado: o servidor guardou, no reinício, se a 1.ª atividade desta conta já tinha sido registada.
+    const isPrimeiraDespesa = state.despesas.length === 0 && !state.ultimoReinicio?.gastoJaRegistado;
     if (isPrimeiraDespesa && userId) metricasPendentes.current = { ...metricasPendentes.current, uid: userId, gasto: true };
     const jaViuHoje = state.conviteDiasMostrados?.includes(trialDaysUsed);
     // Dias em que o convite proactivo aparece: dia 0 (1ª despesa), dia 3
     // Dia 7 é coberto pelo ConquistaModal (nível Consciente)
-    const diaDeConvite = (isPrimeiraDespesa && trialDaysUsed === 0) ||
+    // «Primeira despesa» do dia 0: só uma vez (depois de «Recomeçar vida financeira» não volta a aparecer).
+    const diaDeConvite = (isPrimeiraDespesa && !state.ultimoReinicio && trialDaysUsed === 0 && !jaViuHoje) ||
                          (trialDaysUsed === 3 && !jaViuHoje);
 
     setState(prev => {
@@ -4810,7 +5830,7 @@ export default function App() {
     setState(prev => ({ ...prev, despesas: prev.despesas.filter(d => d.id !== id) }));
   };
   const handleAddEntrada = (entrada) => {
-    if ((state.entradasExtra || []).length === 0 && userId) metricasPendentes.current = { ...metricasPendentes.current, uid: userId, rendimento: true };
+    if ((state.entradasExtra || []).length === 0 && !state.ultimoReinicio?.rendimentoJaRegistado && userId) metricasPendentes.current = { ...metricasPendentes.current, uid: userId, rendimento: true };
     setState(prev => ({ ...prev, entradasExtra: [...(prev.entradasExtra || []), entrada] }));
     setScreen("dashboard");
   };
@@ -4889,10 +5909,20 @@ export default function App() {
   const [conquistaVista, setConquistaVista] = useState(false);
   const [conquistaModal, setConquistaModal] = useState(false);
   const [conviteMomento, setConviteMomento] = useState(false); // modal após 1ª despesa
-  const [deferredPrompt, setDeferredPrompt] = useState(null);   // evento de instalar (Android)
-  const [mostrarInstalar, setMostrarInstalar] = useState(false); // modal de instalar visível agora
   const [mostrarPagarJa, setMostrarPagarJa] = useState(false);   // ecrã de pagamento antecipado (durante teste)
   const [mostrarParabens, setMostrarParabens] = useState(false); // "Parabéns, tens acesso" após ativação
+  const [guiaAtivo, setGuiaAtivo] = useState(null);   // guia aberto agora: { id, modo: "auto" | "manual", voltarA? }
+  const [guiasSessao, setGuiasSessao] = useState({});
+  const guiasPendentes = useRef({ uid: null, itens: {} });                   // guias vistos ainda por confirmar no servidor: { id: versão }
+  const guiasAEnviar = useRef(null);
+  const guiasTimer = useRef(null);
+  const enviarGuiasRef = useRef(null);
+  const guiaAutoMostrado = useRef(false);              // no máximo um guia automático por entrada (nunca empilhado)
+  // Avisos com prioridade sobre o consentimento de notificações, os guias e a avaliação.
+  const avisoPrioritario =
+    (cicloPorConfirmar && !confirmacaoAdiada) ||
+    (state.rendimentoVariavel && state.periodoSalarioConfirmado !== state.dataRecebimento) ||
+    conviteMomento || conquistaModal;
 
   // Deteta quando a conta passou a ativa (pagamento confirmado) e ainda não celebrou
   useEffect(() => {
@@ -4950,6 +5980,16 @@ export default function App() {
     })();
     return () => { vivo = false; };
   }, [userId, aCarregar, authReady, termosTentativa]);
+
+  // «Recomeçar vida financeira»: a opção só aparece se o servidor disser que está disponível (protecções
+  // instaladas e funcionalidade activada). Uma consulta por entrada, depois da verificação legal.
+  useEffect(() => {
+    if (!userId) { setReinicioOk(false); return; }
+    if (aCarregar || !authReady || !state.setup || termosVerif.estado !== "ok" || termosVerif.uid !== userId) return;
+    let vivo = true;
+    reinicioDisponivelNoServidor().then(ok => { if (vivo) setReinicioOk(ok); });
+    return () => { vivo = false; };
+  }, [userId, aCarregar, authReady, state.setup, termosVerif.estado, termosVerif.uid]);
 
   // Lembrete diário INTERNO: uma vez por dia (Africa/Luanda), só com o consentimento ligado, só com
   // o plano configurado e o período em curso confirmado. Usa o mesmo cálculo do dashboard.
@@ -5026,41 +6066,6 @@ export default function App() {
     setAvaliacaoManual(false);
   };
 
-  // Captura o evento de instalação (Android/Chrome) e deteta se já está instalada
-  useEffect(() => {
-    const onBIP = (e) => { e.preventDefault(); setDeferredPrompt(e); };
-    window.addEventListener("beforeinstallprompt", onBIP);
-    // Se já corre como app instalada (standalone), marcar e nunca mais pedir
-    const jaInstalada = window.matchMedia?.("(display-mode: standalone)")?.matches
-      || window.navigator.standalone === true;
-    if (jaInstalada && !state.appInstalada) {
-      setState(prev => ({ ...prev, appInstalada: true }));
-    }
-    // Detetar instalação concluída
-    const onInstalled = () => setState(prev => ({ ...prev, appInstalada: true }));
-    window.addEventListener("appinstalled", onInstalled);
-    return () => {
-      window.removeEventListener("beforeinstallprompt", onBIP);
-      window.removeEventListener("appinstalled", onInstalled);
-    };
-  }, []);
-
-  // Conta uma abertura por sessão (para o timing do lembrete de instalar)
-  useEffect(() => {
-    if (state.setup) {
-      setState(prev => ({ ...prev, aberturas: (prev.aberturas || 0) + 1 }));
-    }
-  }, [state.setup]);
-
-  const handleInstalado = () => {
-    setState(prev => ({ ...prev, appInstalada: true }));
-    setMostrarInstalar(false);
-  };
-  const handleFecharInstalar = () => {
-    setState(prev => ({ ...prev, instalarPedidos: (prev.instalarPedidos || 0) + 1 }));
-    setMostrarInstalar(false);
-  };
-
   useEffect(() => {
     if (!state.setup) return;
     const marcos = NIVEIS.map(n => n.dias);
@@ -5070,30 +6075,82 @@ export default function App() {
     }
   }, [diasAtivos, state.setup]);
 
-  // Decide quando mostrar o convite para instalar — UM aviso por sessão, com prioridade.
-  // Prioridade: confirmar salário > convite pós-despesa > notificações > INSTALAR.
-  // 1º pedido: logo após o setup. Reforços: na 3ª e 6ª abertura online, depois pára.
+  // Guias: fechar, saltar ou concluir contam como «visto» (versão actual). Fica em perfis.dados e o
+  // servidor impede que uma gravação antiga o faça recuar.
+  // Servidor = fonte oficial, e SÓ pela RPC marcar_guia_visualizado (nunca gravando o estado completo). Se a RPC
+  // falhar, o guia fica «visto» só em memória nesta sessão (guiasSessao, fora do estado que se grava no perfil),
+  // fica pendente e volta a ser enviado passados 20 s e a cada novo guia fechado.
+  // Cada pedido pendente pertence a um utilizador (guiasPendentes.current = { uid, itens }). Só se envia enquanto
+  // essa for a sessão actual; respostas de sessões anteriores são ignoradas e os temporizadores cancelam-se ao
+  // terminar ou trocar de conta.
+  const enviarGuiasPendentes = async () => {
+    const pend = guiasPendentes.current;
+    const sessao = sessaoId.current;
+    const bloq = guiasAEnviar.current;
+    // O bloqueio só vale se pertencer à sessão e ao utilizador actuais; o de uma sessão anterior não bloqueia esta.
+    if (bloq && bloq.sessao === sessao && bloq.uid === userIdRef.current) return;
+    if (!pend.uid || pend.uid !== userIdRef.current) return;
+    const uid = pend.uid;
+    const meu = { uid, sessao };
+    guiasAEnviar.current = meu;
+    if (guiasTimer.current) { clearTimeout(guiasTimer.current); guiasTimer.current = null; }
+    const valida = () => sessao === sessaoId.current && uid === userIdRef.current;
+    try {
+      for (const id of Object.keys(pend.itens)) {
+        if (!valida()) break;
+        const versao = pend.itens[id];
+        const ok = await marcarGuiaVisualizado(id, versao);
+        if (!valida()) break; // resposta de outra sessão: ignorada
+        if (ok) {
+          if (pend.itens[id] === versao) delete pend.itens[id];
+          setState(prev => ({ ...prev, guiasVisualizados: { ...(prev.guiasVisualizados || {}), [id]: Math.max(Number(prev.guiasVisualizados && prev.guiasVisualizados[id]) || 0, versao) } }));
+        }
+      }
+    } finally {
+      // Só liberta o bloqueio e agenda nova tentativa quem é o proprietário do bloqueio e continua na sessão actual.
+      if (guiasAEnviar.current === meu) guiasAEnviar.current = null;
+      const actual = guiasPendentes.current;
+      if (valida() && actual.uid === uid && Object.keys(actual.itens).length > 0) {
+        if (guiasTimer.current) clearTimeout(guiasTimer.current);
+        guiasTimer.current = setTimeout(() => {
+          guiasTimer.current = null;
+          if (sessao === sessaoId.current && uid === userIdRef.current && enviarGuiasRef.current) enviarGuiasRef.current();
+        }, 20000);
+      }
+    }
+  };
+  enviarGuiasRef.current = enviarGuiasPendentes;
+  const guiasVistos = () => {
+    const r = { ...(state.guiasVisualizados || {}) };
+    Object.keys(guiasSessao).forEach(k => { r[k] = Math.max(Number(r[k]) || 0, Number(guiasSessao[k]) || 0); });
+    return r;
+  };
+  const handleFecharGuia = (guia, voltarA) => {
+    setGuiasSessao(prev => ({ ...prev, [guia.id]: Math.max(Number(prev[guia.id]) || 0, guia.versao) }));
+    if (guiasPendentes.current.uid !== userId) guiasPendentes.current = { uid: userId, itens: {} };
+    guiasPendentes.current.itens[guia.id] = Math.max(Number(guiasPendentes.current.itens[guia.id]) || 0, guia.versao);
+    enviarGuiasPendentes();
+    setGuiaAtivo(null);
+    if (voltarA) setScreen(voltarA);
+  };
+  // Guia automático: só depois de autenticação, perfil lido, setup, PIN desbloqueado e termos aceites; no ecrã do
+  // guia; nunca por cima de modais efectivamente activos (avisos prioritários, pagamento, avaliação, notificações…);
+  // no máximo um por entrada; só de funcionalidades disponíveis. NÃO depende de notifPerguntado: se o cartão de
+  // consentimento ainda não foi respondido, o guia aparece primeiro e o cartão cede a vez (nunca em simultâneo),
+  // por isso nenhum dos dois fica bloqueado para sempre.
+  const podeMostrarGuia = !!userId && !aCarregar && authReady && perfilLido && state.setup && !bloqueado && !definirPin &&
+    termosVerif.estado === "ok" && termosVerif.uid === userId &&
+    !(trialExpired || mostrarPagarJa || mostrarParabens || mostrarAvaliacao || mostrarPartilhaInstagram || mostrarNotificacoes) &&
+    !avisoPrioritario && !guiaAtivo && !guiaAutoMostrado.current;
+  const guiaAuto = podeMostrarGuia
+    ? (guiasDisponiveis({ reinicioOk }).find(x => !guiaVisto(guiasVistos(), x) && screen === (x.ecra || "dashboard")) || null)
+    : null;
+  const guiaAutoId = guiaAuto ? guiaAuto.id : null;
   useEffect(() => {
-    if (!state.setup || state.appInstalada) return;
-    // Não empilhar com outros modais que tenham prioridade real neste momento.
-    // (As notificações NÃO bloqueiam — o instalar aparece primeiro, e as notificações vêm depois.)
-    const outroAvisoAtivo =
-      (cicloPorConfirmar && !confirmacaoAdiada) ||
-      (state.rendimentoVariavel && state.periodoSalarioConfirmado !== state.dataRecebimento) ||
-      conviteMomento || conquistaModal;
-    if (outroAvisoAtivo) return;
-
-    const ab = state.aberturas || 0;
-    const pedidos = state.instalarPedidos || 0;
-    // 1º pedido após setup (1ª abertura); reforço na 3ª e 6ª; máximo 3 vezes.
-    const deveMostrar =
-      (pedidos === 0) ||
-      (pedidos === 1 && ab >= 3) ||
-      (pedidos === 2 && ab >= 6);
-    if (deveMostrar) setMostrarInstalar(true);
-  }, [state.setup, state.appInstalada, state.aberturas, state.instalarPedidos,
-      conviteMomento, conquistaModal, cicloPorConfirmar, confirmacaoAdiada,
-      state.rendimentoVariavel, state.periodoSalarioConfirmado, state.dataRecebimento]);
+    if (!guiaAutoId) return;
+    const t = setTimeout(() => { guiaAutoMostrado.current = true; setGuiaAtivo({ id: guiaAutoId, modo: "auto" }); }, 900);
+    return () => clearTimeout(t);
+  }, [guiaAutoId]);
 
   // Pedido de avaliação — PRIORIDADE MAIS BAIXA de todas.
   // No trial: uma única vez, ao 7º dia. Depois do trial: espaçado (~30 dias).
@@ -5102,11 +6159,11 @@ export default function App() {
     if (!state.setup) return;
     // Não empilhar: cede a vez a todos os outros avisos e ecrãs.
     const algoAtivo =
-      mostrarInstalar || mostrarPagarJa || conviteMomento || conquistaModal ||
+      mostrarPagarJa || conviteMomento || conquistaModal ||
       !state.notifPerguntado ||
       (cicloPorConfirmar && !confirmacaoAdiada) ||
       (state.rendimentoVariavel && state.periodoSalarioConfirmado !== state.dataRecebimento) ||
-      (!state.appInstalada && (state.instalarPedidos || 0) === 0);
+      !!guiaAtivo;
     if (algoAtivo) return;
 
     if (!trialExpired) {
@@ -5125,8 +6182,8 @@ export default function App() {
       }
     }
   }, [state.setup, trialDaysUsed, trialExpired, state.avaliacaoTrialFeita,
-      state.notifPerguntado, state.appInstalada, state.instalarPedidos,
-      mostrarInstalar, mostrarPagarJa, conviteMomento, conquistaModal, cicloPorConfirmar, confirmacaoAdiada,
+      state.notifPerguntado, guiaAtivo,
+      mostrarPagarJa, conviteMomento, conquistaModal, cicloPorConfirmar, confirmacaoAdiada,
       state.rendimentoVariavel, state.periodoSalarioConfirmado, state.dataRecebimento, state.ultimoPedidoAvaliacao]);
 
   // Ecrã de carregamento enquanto verifica a sessão no Supabase
@@ -5136,6 +6193,27 @@ export default function App() {
         <div style={{ textAlign: "center" }}>
           <div style={{ marginBottom: 12 }}><Sol size={44} /></div>
           <div style={{ color: "#8A8070", fontSize: "0.9em" }}>A carregar…</div>
+        </div>
+      </div>
+    );
+  }
+
+  // O perfil não pôde ser lido do servidor: nada do cache nem valores por omissão são mostrados ou gravados.
+  if (userId && perfilFalhou && !perfilLido) {
+    return (
+      <div style={{ ...S.app, display: "flex", alignItems: "center", justifyContent: "center", minHeight: "100vh", padding: 24 }}>
+        <div style={{ textAlign: "center", maxWidth: 340 }}>
+          <div style={{ marginBottom: 12 }}><Sol size={44} /></div>
+          <div style={{ fontSize: "1.1em", fontWeight: 800, color: "#E8E0D0", marginBottom: 8 }}>Não foi possível carregar os teus dados</div>
+          <p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 18 }}>
+            Não alterámos nada. Verifica a ligação e tenta de novo; também voltamos a tentar sozinhos.
+          </p>
+          <button onClick={tentarPerfilDeNovo} disabled={aTentarPerfil} style={{ ...S.btn, opacity: aTentarPerfil ? 0.5 : 1 }}>
+            {aTentarPerfil ? "A tentar…" : "Tentar de novo"}
+          </button>
+          <button onClick={handleLogout} style={{ width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginTop: 10 }}>
+            Terminar sessão
+          </button>
         </div>
       </div>
     );
@@ -5243,10 +6321,10 @@ export default function App() {
   }
 
   // Which tabs show the bottom nav
-  const showNav = ["dashboard","goals","settings","charts","convite","editarDados","todasDespesas","todasEntradas","addEntrada","etiquetas"].includes(screen);
+  const showNav = ["dashboard","goals","settings","charts","convite","editarDados","todasDespesas","todasEntradas","addEntrada","etiquetas","guias"].includes(screen);
   const navActive = screen === "charts" ? "charts"
     : screen === "goals" ? "goals"
-    : ["settings","editarDados","todasDespesas","todasEntradas","etiquetas","convite"].includes(screen) ? "settings"
+    : ["settings","editarDados","todasDespesas","todasEntradas","etiquetas","convite","guias"].includes(screen) ? "settings"
     : "dashboard";
 
   return (
@@ -5291,9 +6369,9 @@ export default function App() {
           {state.setup && !cicloPorConfirmar && state.rendimentoVariavel && state.periodoSalarioConfirmado !== state.dataRecebimento && (
             <ConfirmarSalarioModal salarioAnterior={state.salario} onConfirmar={handleConfirmarSalario} />
           )}
-          {/* Cartão de consentimento de notificações — só DEPOIS de tratar o convite de instalar */}
-          {state.setup && !state.notifPerguntado && !mostrarInstalar &&
-           (state.appInstalada || (state.instalarPedidos || 0) >= 1) && (
+          {/* Cartão de consentimento de notificações — cede a vez aos avisos prioritários (confirmar pagamento
+              ou salário, convite pós-despesa, conquista) e aparece uma vez, sem depender de nenhum convite */}
+          {state.setup && !state.notifPerguntado && !avisoPrioritario && !guiaAuto && !guiaAtivo && (
             <NotifConsentModal onGuardar={handleNotifConsent} />
           )}
           {/* Dica de registo — aparece no 2º/3º dia de uso, uma vez */}
@@ -5315,9 +6393,12 @@ export default function App() {
         </>
       )}
       {screen === "admin"      && <AdminScreen onBack={() => setScreen("settings")} />}
-      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onToggleNotif={handleToggleNotif} onBack={() => setScreen("dashboard")} onEditarDados={() => setScreen("editarDados")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={contaPaga ? `Conta ativa${state.planoAtivo ? " · " + (state.planoAtivo === "anual" ? "Anual" : "Mensal") : ""}` : (trialExpired ? "O teu período gratuito terminou — subscreve" : `Período gratuito — ${trialDaysLeft} dias restantes`)} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft} />}
+      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onToggleNotif={handleToggleNotif} onBack={() => setScreen("dashboard")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={contaPaga ? `Conta ativa${state.planoAtivo ? " · " + (state.planoAtivo === "anual" ? "Anual" : "Mensal") : ""}` : (trialExpired ? "O teu período gratuito terminou — subscreve" : `Período gratuito — ${trialDaysLeft} dias restantes`)} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft} />}
       {screen === "etiquetas"  && <EtiquetasScreen etiquetasCustom={state.etiquetasCustom || {}} onDelete={handleDeleteEtiqueta} onBack={() => setScreen("settings")} />}
-      {screen === "editarDados" && <EditarDadosScreen state={state} onSave={handleSettingsSave} onBack={() => setScreen("settings")} />}
+      {screen === "editarDados" && <EditarDadosScreen state={state} onSave={handleSettingsSave} onBack={() => setScreen("settings")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} />}
+      {screen === "reiniciar"   && <ReiniciarVidaFinanceiraScreen state={state} pendente={reinicioPendente} onVoltar={() => setScreen("settings")} onExecutar={handleReiniciar} onVerificar={handleVerificarReinicio} onConcluir={() => setScreen("dashboard")} />}
+      {screen === "guias"       && <GuiasScreen guias={guiasDisponiveis({ reinicioOk })} visualizados={guiasVistos()} onBack={() => setScreen("settings")}
+                                     onVer={(g) => { if (g.ecra && g.ecra !== screen) setScreen(g.ecra); setGuiaAtivo({ id: g.id, modo: "manual", voltarA: "guias" }); }} />}
       {screen === "convite"     && <ConviteScreen inviteCode={state.inviteCode} inviteCount={state.inviteCount} diasAtivos={diasAtivos} onBack={() => setScreen("dashboard")} />}
       {screen === "add"        && <AddExpenseScreen onSave={handleAddExpense} onBack={() => setScreen("dashboard")}
                                     despesasAnteriores={state.despesas}
@@ -5348,15 +6429,6 @@ export default function App() {
         />
       )}
 
-      {/* Convite para instalar a app (PWA) — só um aviso por sessão, nunca empilhado */}
-      {mostrarInstalar && !conviteMomento && !conquistaModal && (
-        <InstalarAppModal
-          deferredPrompt={deferredPrompt}
-          onInstalado={handleInstalado}
-          onFechar={handleFecharInstalar}
-        />
-      )}
-
       {/* Avaliação por estrelas — prioridade mais baixa; sempre dispensável */}
       {mostrarAvaliacao && (
         <AvaliacaoModal
@@ -5374,6 +6446,12 @@ export default function App() {
           onFechar={() => { setMostrarParabens(false); setState(prev => ({ ...prev, parabensPagamentoVisto: true })); }}
         />
       )}
+
+      {/* Guias e novidades */}
+      {guiaAtivo && (() => {
+        const g = GUIAS.find(x => x.id === guiaAtivo.id);
+        return g ? <GuiaPlayer key={g.id} guia={g} onFechar={() => handleFecharGuia(g, guiaAtivo.voltarA)} /> : null;
+      })()}
 
       {/* Notificações */}
       {mostrarNotificacoes && (
