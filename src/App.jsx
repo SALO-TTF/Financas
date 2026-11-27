@@ -4062,6 +4062,7 @@ function ConviteScreen({ inviteCode, inviteCount, diasAtivos, onBack }) {
 
         {/* Recompensa — 1 mês grátis quando o amigo subscrever */}
         <div style={{
+          display: "none",
           background: "linear-gradient(135deg,#0A1A0A,#081208)",
           border: "1px solid #22C55E40",
           borderRadius: 16, padding: "18px 18px", marginBottom: 20,
