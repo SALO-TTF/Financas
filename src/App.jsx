@@ -2292,7 +2292,7 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, state, reinicioOk = false, o
         </GrupoConfig>
 
         <GrupoConfig titulo="COMUNIDADE E AJUDA">
-          <LinhaConfig icone="users" titulo="Convidar amigos" sub="Convida amigos para a Klaco" onClick={onOpenConvite} />
+         {/*  <LinhaConfig icone="users" titulo="Convidar amigos" sub="Convida amigos para a Klaco" onClick={onOpenConvite} />*/}
           <LinhaConfig icone="bulb" titulo="Guias e novidades" sub="Volta a ver como a Klaco funciona" onClick={onGuias} />
           <LinhaConfig icone="star" titulo="Deixar a tua opinião" sub="Avalia a Klaco e diz-nos o que achas" onClick={onOpenAvaliacao} />
           <LinhaConfig icone="chat" titulo="Suporte e dúvidas" sub="Pagamentos, sugestões e problemas técnicos" onClick={() => setMostrarSuporte(true)} ultimo />
