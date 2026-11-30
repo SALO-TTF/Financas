@@ -321,7 +321,13 @@ function aplicarEdicaoDados(prev, data) {
   const proxAntes = soData(base.proximoPagamento), proxDepois = soData(d.proximoPagamento);
   if (proxDepois && proxDepois !== proxAntes) novo.diaPagamento = Number(proxDepois.slice(8, 10));
   const recAntes = soData(base.dataRecebimento), recDepois = soData(d.dataRecebimento);
-  if (recDepois && recAntes && recDepois !== recAntes) {
+  // Primeiro rendimento recebido (estava «Em breve»): o período financeiro passa a começar na data do recebimento e fica
+  // confirmado. Os objectivos não se mexem: acumulam no novo período, como acontece ao confirmar o primeiro pagamento.
+  const primeiroRecebimento = !!base.semEntradaInicial && d.semEntradaInicial === false;
+  if (primeiroRecebimento) {
+    novo.semEntradaInicial = false;
+    if (recDepois) novo.periodoSalarioConfirmado = recDepois;
+  } else if (recDepois && recAntes && recDepois !== recAntes) {
     if (base.periodoSalarioConfirmado === base.dataRecebimento) novo.periodoSalarioConfirmado = d.dataRecebimento;
     if (Array.isArray(base.objectivos)) {
       novo.objectivos = base.objectivos.map(g => (g && g.ultimoPeriodoAuto === base.dataRecebimento) ? { ...g, ultimoPeriodoAuto: d.dataRecebimento } : g);
@@ -333,9 +339,15 @@ function aplicarEdicaoDados(prev, data) {
 // Validação das datas e valores da edição. Devolve a mensagem de erro ou null. Os períodos já fechados
 // protegem-se: com histórico, a data do último pagamento não se altera aqui (o lançamento das datas
 // entre períodos deixaria de contar ou contaria duas vezes).
-function validarEdicaoDatas(state, { dataRecebimento, proximoPagamento }, hoje = hojeLuanda()) {
+function validarEdicaoDatas(state, { dataRecebimento, proximoPagamento, primeiroRecebimento = false }, hoje = hojeLuanda()) {
   const rec = soData(dataRecebimento), prox = soData(proximoPagamento);
   if (!rec || !prox) return "Indica as duas datas.";
+  if (primeiroRecebimento) { // «Em breve» → recebido: a data do recebimento é a de hoje ou anterior; o próximo pagamento é futuro
+    if (rec > hoje) return "A data em que recebeste não pode ser no futuro.";
+    if (prox <= rec) return "O próximo pagamento tem de ser depois do recebimento.";
+    if (prox <= hoje) return "A data do próximo pagamento tem de ser no futuro.";
+    return null;
+  }
   const temHistorico = Array.isArray(state.historicoPeriodos) && state.historicoPeriodos.length > 0;
   const recMudou = rec !== soData(state.dataRecebimento);
   const proxMudou = prox !== soData(state.proximoPagamento);
@@ -391,17 +403,20 @@ async function marcarNotificacoesLidas(ids) {
 
 // Gera os lembretes do utilizador autenticado (Edge Function gerar-lembretes). O servidor identifica
 // o utilizador pelo token; aqui envia-se explicitamente dry_run:false. Erros nunca bloqueiam a app.
+// Resposta: criadas, duplicadas, ignoradas e adiadas são todos resultados normais (números ou listas); só um erro é falha.
+const contagemMotor = (v) => (Array.isArray(v) ? v.length : (Number.isFinite(Number(v)) ? Number(v) : 0));
 async function executarGerarLembretes() {
   try {
     const { data: { session } } = await supabase.auth.getSession();
-    if (!session?.access_token) return false;
-    const { error } = await supabase.functions.invoke("gerar-lembretes", {
+    if (!session?.access_token) return null;
+    const { data, error } = await supabase.functions.invoke("gerar-lembretes", {
       headers: { Authorization: `Bearer ${session.access_token}` },
       body: { dry_run: false },
     });
-    if (error) { console.error("gerar-lembretes:", error.message || error); return false; }
-    return true;
-  } catch (e) { console.error("gerar-lembretes:", e); return false; }
+    if (error) { console.error("gerar-lembretes:", error.message || error); return null; }
+    const d = data && typeof data === "object" ? data : {};
+    return { criadas: contagemMotor(d.criadas), duplicadas: contagemMotor(d.duplicadas), ignoradas: contagemMotor(d.ignoradas), adiadas: contagemMotor(d.adiadas) };
+  } catch (e) { console.error("gerar-lembretes:", e); return null; }
 }
 
 // ── Termos de Uso: aceitação registada no servidor ────────────────────────────
@@ -462,6 +477,7 @@ async function registarLembreteDiario(valor) {
   try {
     const { data, error } = await supabase.rpc("registar_lembrete_diario", { p_valor: valor });
     if (error) { console.error("registar_lembrete_diario:", error.message); return null; }
+    // «gerido_pelo_novo_motor» é uma resposta normal: o lembrete passa a ser criado pelo motor (gerar-lembretes), não aqui.
     return data || null;
   } catch (e) { console.error("registar_lembrete_diario:", e); return null; }
 }
@@ -608,6 +624,10 @@ const adminCondicaoUtilizador = (id) => chamarRpc("admin_consultar_condicao_util
 const adminClassificarAcesso = (id) => chamarRpc("admin_classificar_acesso", { p_utilizador_id: id });
 const adminListarPagamentos = (a) => chamarRpc("admin_listar_pagamentos_v2", { p_utilizador_id: a.utilizadorId || null, p_estado: a.estado || "todos", p_origem: a.origem || "todos", p_limite: a.limite, p_offset: a.offset });
 const adminMonitorizarConvites = (a) => chamarRpc("admin_monitorizar_convites", { p_estado: a.estado || null, p_limite: a.limite, p_offset: a.offset });
+const adminMonitorizarNotificacoes = () => chamarRpc("admin_monitorizar_notificacoes");
+const adminListarFalhasNotificacoes = (a) => chamarRpc("admin_listar_falhas_notificacoes", { p_estado: a.estado || null, p_limite: a.limite, p_offset: a.offset });
+const adminListarAuditoriaNotificacoes = (a) => chamarRpc("admin_listar_auditoria_notificacoes", { p_utilizador_id: a.utilizadorId || null, p_limite: a.limite, p_offset: a.offset });
+const adminReactivarNotificacao = (utilizadorId) => chamarRpc("admin_reactivar_notificacao_utilizador", { p_utilizador_id: utilizadorId });
 const adminResolverOcorrencia = (id, motivo) => chamarRpc("admin_resolver_ocorrencia_convite", { p_ocorrencia_id: id, p_motivo: motivo });
 
 // Apresentação
@@ -2171,6 +2191,19 @@ function SuporteModal({ onFechar }) {
 function infoTipoNotif(tipo) {
   const t = String(tipo || "").toLowerCase();
   const legivel = t ? t.replace(/_/g, " ").replace(/^./, c => c.toUpperCase()) : "Notificação";
+  // Tipos do motor de notificações: sistema, trial, subscricao, pagamento, lembrete, financeiro, objectivo, convite, novidade.
+  const TIPOS = {
+    sistema: { icone: "wrench", cor: "#A09880", rotulo: "Sistema" },
+    trial: { icone: "hourglass", cor: "#F59E0B", rotulo: "Teste grátis" },
+    subscricao: { icone: "card", cor: "#22C55E", rotulo: "Subscrição" },
+    pagamento: { icone: "card", cor: "#F59E0B", rotulo: "Pagamento" },
+    lembrete: { icone: "bell", cor: "#F59E0B", rotulo: "Lembrete" },
+    financeiro: { icone: "chart", cor: "#F59E0B", rotulo: "Financeiro" },
+    objectivo: { icone: "target", cor: "#22C55E", rotulo: "Objectivo" },
+    convite: { icone: "gift", cor: "#22C55E", rotulo: "Convite" },
+    novidade: { icone: "bulb", cor: "#3B82F6", rotulo: "Novidade" },
+  };
+  if (TIPOS[t]) return TIPOS[t];
   if (t.includes("aprov")) return { icone: "checkCircle", cor: "#22C55E", rotulo: "Pagamento aprovado" };
   if (t.includes("rejeit")) return { icone: "xCircle", cor: "#EF4444", rotulo: "Pagamento rejeitado" };
   if (t.includes("lembrete")) return { icone: "bell", cor: "#F59E0B", rotulo: "Lembrete diário" };
@@ -2395,6 +2428,15 @@ function EditarDadosScreen({ state, onSave, onBack, reinicioOk = false, onReinic
   const [pct, setPct] = useState({ ...state.pct });
   const [guardado, setGuardado] = useState(false);
   const [aGuardar, setAGuardar] = useState(false);
+  // «Em breve»: o rendimento ainda não foi recebido. Só muda quando a pessoa o confirma aqui, explicitamente.
+  const emBreve = !!state.semEntradaInicial;
+  const [recebeu, setRecebeu] = useState(false);
+  const primeiroRecebimento = emBreve && recebeu;
+  const escolherRecebeu = (sim) => {
+    setRecebeu(sim);
+    if (sim) { setDataRecebimento(hojeLuanda()); if (soData(proximoPagamento) && soData(proximoPagamento) <= hojeLuanda()) setProximoPagamento(""); }
+    else { setDataRecebimento(state.dataRecebimento); setProximoPagamento(state.proximoPagamento); }
+  };
 
   const handleSalario = (raw) => {
     const { valor, display } = parseValorInput(raw);
@@ -2411,7 +2453,7 @@ function EditarDadosScreen({ state, onSave, onBack, reinicioOk = false, onReinic
   const totalPct = Object.values(pct).reduce((a, b) => a + (parseInt(b) || 0), 0);
   const sal = parseFloat(salario) || 0;
   // Datas: validadas antes de gravar (períodos já fechados não se alteram aqui).
-  const erroDatas = validarEdicaoDatas(state, { dataRecebimento, proximoPagamento });
+  const erroDatas = validarEdicaoDatas(state, { dataRecebimento, proximoPagamento, primeiroRecebimento });
   const periodoFechado = Array.isArray(state.historicoPeriodos) && state.historicoPeriodos.length > 0;
   const valid = sal > 0 && totalPct === 100 && !erroDatas;
 
@@ -2452,16 +2494,32 @@ function EditarDadosScreen({ state, onSave, onBack, reinicioOk = false, onReinic
               placeholder="0" style={S.bigInput} />
           </div>
         </div>
+        {emBreve && (
+          <div style={S.field}>
+            <label style={S.label}>JÁ RECEBESTE O TEU RENDIMENTO?</label>
+            <div style={{ display: "flex", gap: 8 }}>
+              {[[true, "Sim, já recebi"], [false, "Ainda não"]].map(([v, rot]) => (
+                <button key={String(v)} onClick={() => escolherRecebeu(v)} aria-pressed={recebeu === v}
+                  style={{ flex: 1, padding: "12px 10px", borderRadius: 12, background: recebeu === v ? "#F59E0B1F" : "#0A0A0A", border: `1px solid ${recebeu === v ? "#F59E0B" : "#222"}`, color: recebeu === v ? "#F59E0B" : "#BDB3A0", fontWeight: 700, fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit" }}>{rot}</button>
+              ))}
+            </div>
+            <div style={{ fontSize: "0.78em", color: "#9F9582", marginTop: 6, lineHeight: 1.45 }}>
+              {recebeu ? "O teu número do dia passa a ser calculado a partir da data em que recebeste." : "Enquanto não recebes, o teu número continua «Em breve»."}
+            </div>
+          </div>
+        )}
+        {(!emBreve || recebeu) && (
         <div style={S.field}>
-          <label style={S.label}>DATA DO ÚLTIMO PAGAMENTO</label>
-          <input type="date" value={dataRecebimento} onChange={e => setDataRecebimento(e.target.value)} disabled={periodoFechado}
-            style={{ ...S.dateInput, ...(periodoFechado ? { opacity: 0.55 } : {}) }} />
-          {periodoFechado && (
+          <label style={S.label}>{primeiroRecebimento ? "DATA EM QUE RECEBESTE" : "DATA DO ÚLTIMO PAGAMENTO"}</label>
+          <input type="date" value={dataRecebimento} onChange={e => setDataRecebimento(e.target.value)} disabled={periodoFechado && !primeiroRecebimento} max={primeiroRecebimento ? hojeLuanda() : undefined}
+            style={{ ...S.dateInput, ...(periodoFechado && !primeiroRecebimento ? { opacity: 0.55 } : {}) }} />
+          {periodoFechado && !primeiroRecebimento && (
             <div style={{ fontSize: "0.78em", color: "#9F9582", marginTop: 6, lineHeight: 1.45 }}>
               O período actual começou quando confirmaste o pagamento. Para proteger o teu histórico, esta data não se altera aqui.
             </div>
           )}
         </div>
+        )}
         <div style={S.field}>
           <label style={S.label}>DATA DO PRÓXIMO PAGAMENTO</label>
           <input type="date" value={proximoPagamento} onChange={e => setProximoPagamento(e.target.value)} style={S.dateInput} />
@@ -2497,7 +2555,7 @@ function EditarDadosScreen({ state, onSave, onBack, reinicioOk = false, onReinic
             if (aGuardar) return;
             setAGuardar(true);
             let r = null;
-            try { r = await onSave({ nome: nome.trim(), salario: sal, dataRecebimento, proximoPagamento, pct }); } catch (e) { r = { ok: false }; }
+            try { r = await onSave({ nome: nome.trim(), salario: sal, dataRecebimento, proximoPagamento, pct, ...(primeiroRecebimento ? { semEntradaInicial: false, periodoSalarioConfirmado: dataRecebimento } : {}) }); } catch (e) { r = { ok: false }; }
             setAGuardar(false);
             if (r && r.ok) { setGuardado(true); setTimeout(() => setGuardado(false), 2600); } // sucesso só depois de o servidor confirmar
           }}
@@ -2719,7 +2777,8 @@ function ReiniciarVidaFinanceiraScreen({ state, pendente = null, onVoltar, onExe
               <div style={titulo}>O QUE FICA</div>
               {linha("A tua conta: nome, telefone e email", true)}
               {linha("O PIN e a biometria", true)}
-              {linha("A tua subscrição, os pagamentos e o período experimental", true)}
+              {linha("A tua subscrição, o histórico de pagamentos e o período experimental", true)}
+              {linha("O teu código de convite, os convidados e as recompensas", true)}
               {linha("As preferências de notificações e as etiquetas", true)}
               {linha("Os termos aceites e os guias já vistos", true)}
             </div>
@@ -2837,7 +2896,7 @@ function ReiniciarVidaFinanceiraScreen({ state, pendente = null, onVoltar, onExe
             <div style={{ background: "#1A0D0D", border: "1px solid #EF444450", borderRadius: 16, padding: "16px", marginBottom: 16 }}>
               <div style={{ fontSize: "1em", fontWeight: 800, color: "#F87171", marginBottom: 8 }}>Última confirmação</div>
               <div style={{ fontSize: "0.88em", color: "#E8C8C0", lineHeight: 1.6 }}>
-                Vais eliminar <strong>definitivamente</strong> {nDespesas} {nDespesas === 1 ? "despesa" : "despesas"}, {nEntradas} {nEntradas === 1 ? "entrada extra" : "entradas extra"} e {nPeriodos} {nPeriodos === 1 ? "período" : "períodos"} de histórico{apagarObjectivos && objectivos.length > 0 ? `, e os teus ${objectivos.length} ${objectivos.length === 1 ? "objectivo" : "objectivos"}` : ""}. Não é possível desfazer.
+                Vais eliminar <strong>definitivamente</strong> {nDespesas} {nDespesas === 1 ? "despesa" : "despesas"}, {nEntradas} {nEntradas === 1 ? "entrada extra" : "entradas extra"} e {nPeriodos} {nPeriodos === 1 ? "período" : "períodos"} de histórico{apagarObjectivos && objectivos.length > 0 ? `, e os teus ${objectivos.length} ${objectivos.length === 1 ? "objectivo" : "objectivos"}` : ""}. Não é possível desfazer.{" "}A tua subscrição, o histórico de pagamentos, o código de convite, os convidados e as recompensas serão preservados.
               </div>
             </div>
             <div style={S.field}>
@@ -2882,7 +2941,7 @@ const GUIAS = [
     ],
   },
   {
-    id: "reinicio-financeiro", versao: 1, funcionalidade: "reinicio-financeiro", ecra: null, requer: "reinicio",
+    id: "reinicio-financeiro", versao: 2, funcionalidade: "reinicio-financeiro", ecra: null, requer: "reinicio",
     titulo: "Recomeçar vida financeira",
     descricao: "Como começar um novo planeamento, do zero.",
     passos: [
@@ -2893,7 +2952,7 @@ const GUIAS = [
       { titulo: "O que é eliminado",
         texto: "As despesas, as entradas extra, o histórico dos períodos e os saldos transportados. Os objectivos só são eliminados se escolheres." },
       { titulo: "O que fica",
-        texto: "A tua conta, o PIN, a subscrição e o período experimental, os termos aceites, as preferências de notificações, as etiquetas e os guias já vistos." },
+        texto: "A tua conta, o PIN, a subscrição e o período experimental, o histórico de pagamentos, o teu código de convite, os convidados e as recompensas, os termos aceites, as preferências de notificações, as etiquetas e os guias já vistos." },
       { titulo: "Confirmação segura",
         texto: "Antes de apagar, mostramos um resumo e pedimos que escrevas RECOMEÇAR. Só dizemos que está feito depois de o servidor confirmar. Não é possível desfazer." },
     ],
@@ -2934,7 +2993,7 @@ const GUIAS = [
     ],
   },
   {
-    id: "administracao", versao: 2, funcionalidade: "administracao", ecra: "admin", requer: "admin",
+    id: "administracao", versao: 3, funcionalidade: "administracao", ecra: "admin", requer: "admin",
     titulo: "Guia do painel de administração",
     descricao: "Condições, pagamentos, convites e limites do painel.",
     passos: [
@@ -2942,9 +3001,10 @@ const GUIAS = [
       { titulo: "Pagamento pendente não é uma condição", texto: "Um utilizador pode ter a subscrição activa e uma renovação por pagar. «Pagamento pendente» aparece à parte, como filtro e etiqueta." },
       { titulo: "Pesquisa, filtros e páginas", texto: "A pesquisa, os filtros e as páginas são feitos pelo servidor. Pesquisa por nome, e-mail ou telefone e usa «Mais» para ver mais resultados." },
       { titulo: "Consulta de um utilizador", texto: "Mostra a identificação, a condição, o plano e a validade, os pagamentos e as recompensas. «Consultar condição de acesso» é só uma consulta: não altera nada." },
-      { titulo: "Pagamentos", texto: "Mostra o cliente, o valor, o plano, a origem, o estado e a data. Filtra por estado e origem. Os pagamentos anteriores à integração aparecem como «Histórico anterior à integração»: não são assumidos como manuais." },
+      { titulo: "Pagamentos", texto: "Mostra o cliente, o valor, o plano, a origem, o estado e a data. Filtra por estado e origem. Os totais seguem os filtros escolhidos. A origem «Manual» aparece como «Histórico manual». Os pagamentos anteriores à integração aparecem como «Histórico anterior à integração»: não são assumidos como manuais." },
       { titulo: "Convites", texto: "Mostra o estado do programa, os convites, os convidados que pagaram e os meses em validação, disponíveis, utilizados e anulados. O valor bruto dos pagamentos não é lucro líquido." },
       { titulo: "Ocorrências", texto: "Só podes resolver ocorrências de anulação elegíveis, com um motivo de 10 a 1000 caracteres e depois de confirmares. As falhas técnicas ficam como tal." },
+      { titulo: "Notificações", texto: "Monitorização mostra o estado do motor de notificações. Falhas lista os utilizadores com falhas e, quando o servidor permite, tem o botão «Reactivar», que pede confirmação. Auditoria mostra quem fez o quê e quando. Aqui não se liga nem desliga o motor." },
       { titulo: "O que o painel não faz", texto: "Não confirma pagamentos, não faz reembolsos, não atribui recompensas nem altera o acesso de ninguém." },
     ],
   },
@@ -5207,12 +5267,24 @@ const PALAVRAS_ACENTO = { codigo: "código", codigos: "códigos", descricao: "de
 const rotuloChave = (k) => ROTULOS_CHAVE[k] || String(k).split("_").map(w => PALAVRAS_ACENTO[w] || w).join(" ").replace(/^./, c => c.toUpperCase());
 // Tradução (só apresentação) dos estados técnicos devolvidos pelo servidor; os valores internos não mudam.
 const TRAD_VALOR = { pendente: "Pendente", aprovado: "Aprovado", rejeitado: "Rejeitado", pago: "Pago", expirado: "Expirado", falhado: "Falhou", cancelado: "Cancelado",
-  em_validacao: "Em validação", disponivel: "Disponível", utilizada: "Utilizada", anulada: "Anulada", bai_paga: "BAI Paga", manual: "Manual",
+  em_validacao: "Em validação", disponivel: "Disponível", utilizada: "Utilizada", anulada: "Anulada", bai_paga: "BAI Paga", manual: "Histórico manual",
   historico_nao_classificado: "Histórico anterior à integração", mensal: "Mensal", anual: "Anual" };
 const trad = (v) => (typeof v === "string" && TRAD_VALOR[v]) || v;
 const TRAD_ESTADO_REGISTADO = { trial: "Teste", ativo: "Activo", expirado: "Expirado" };
 // Chaves técnicas (identificadores e propriedades internas) que não se apresentam directamente.
 const CHAVE_TECNICA = /^(id|uuid|ok|sucesso|condicao_disponivel|paginacao|versao|metadata|raw|merchant_transaction_id)$|(_id|_uuid)$/;
+// Data de início da subscrição: só se o backend a devolver (chave com «inicio/desde» + subscrição/plano/acesso). Nunca se deduz.
+const inicioSubscricao = (...objs) => {
+  for (const o of objs) {
+    if (!o || typeof o !== "object") continue;
+    for (const nivel of [o, ...Object.values(o).filter(v => v && typeof v === "object" && !Array.isArray(v))]) {
+      const k = Object.keys(nivel).find(c => /^(inicio|desde)_(da_)?(subscri|plano|acesso)|^(subscri|plano|acesso)\w*_(inicio|desde)$/.test(c) && typeof nivel[c] === "string" && nivel[c]);
+      if (k) return nivel[k];
+    }
+  }
+  return null;
+};
+const humano = (v) => { const t = trad(v); return (typeof t === "string" && t) ? (t === v ? t.replace(/_/g, " ").replace(/^./, c => c.toUpperCase()) : t) : "—"; };
 // Procura um valor simples no objecto ou num sub-objecto directo (sem inventar campos).
 const buscar = (d, k) => {
   if (!d || typeof d !== "object") return undefined;
@@ -5231,7 +5303,7 @@ function valorGenerico(k, v) {
   if (typeof v === "boolean") return v ? "Sim" : "Não";
   if (k === "condicao" && ROTULO_CONDICAO[v]) return ROTULO_CONDICAO[v];
   if (k === "estado_registado" && TRAD_ESTADO_REGISTADO[v]) return TRAD_ESTADO_REGISTADO[v];
-  if (/^(estado|origem|plano)$/.test(k) && TRAD_VALOR[v]) return TRAD_VALOR[v];
+  if (/^(estado(_.+)?|origem|plano)$/.test(k) && TRAD_VALOR[v]) return TRAD_VALOR[v];
   if (typeof v === "number") return /valor|montante|bruto/i.test(k) ? fmtValorKz(v) : String(v);
   if (typeof v === "string") {
     if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return fmtDataHoraLuanda(v);
@@ -5241,12 +5313,21 @@ function valorGenerico(k, v) {
   return null; // objecto/lista: tratado por quem chama
 }
 // Mostra qualquer objecto devolvido pelo servidor como linhas «rótulo: valor» (sem inventar campos).
-// Indicadores do programa de convites: primeiro os essenciais (convites, convidados que pagaram, meses por estado),
-// depois os restantes. Usa só as chaves que o servidor devolve; nada é calculado nem inventado.
-const PRIORIDADE_INDICADORES = [/convites|codigos/, /convidados.*pag|pagaram/, /valida/, /disponiv/, /utiliz/, /anulad/];
-function ordenarIndicadores(obj) {
-  const peso = (k) => { const i = PRIORIDADE_INDICADORES.findIndex(r => r.test(k)); return i < 0 ? 99 : i; };
-  return Object.fromEntries(Object.entries(obj).sort((a, b) => peso(a[0]) - peso(b[0])));
+// Indicadores do programa de convites organizados por tema (convites, meses de recompensa, pagamentos, outros).
+// Usa só as chaves que o servidor devolve; nada é calculado nem inventado.
+const GRUPOS_INDICADORES = [
+  ["CONVITES", /convites|codigos|convidados/],
+  ["MESES DE RECOMPENSA", /valida|disponiv|utiliz|anulad|mes/],
+  ["PAGAMENTOS ASSOCIADOS", /valor|bruto|pagamento/],
+];
+function agruparIndicadores(obj) {
+  const grupos = GRUPOS_INDICADORES.map(([t]) => [t, {}]); const outros = {};
+  Object.entries(obj).forEach(([k, v]) => {
+    const i = GRUPOS_INDICADORES.findIndex(([, r]) => r.test(k));
+    if (i >= 0) grupos[i][1][k] = v; else outros[k] = v;
+  });
+  if (Object.keys(outros).length) grupos.push(["OUTROS", outros]);
+  return grupos.filter(([, o]) => Object.keys(o).length > 0);
 }
 function ListaCampos({ obj, profundidade = 0, omitir = [] }) {
   if (!obj || typeof obj !== "object") return null;
@@ -5282,7 +5363,7 @@ function ListaCampos({ obj, profundidade = 0, omitir = [] }) {
 const COR_ESTADO_PAG = { pendente: "#F59E0B", aprovado: "#22C55E", pago: "#22C55E", rejeitado: "#EF4444", expirado: "#EF4444", falhado: "#EF4444", cancelado: "#EF4444" };
 
 function AdminScreen({ onBack, onGuia }) {
-  const [aba, setAba] = useState("utilizadores");   // utilizadores | pagamentos | convites
+  const [aba, setAba] = useState("utilizadores");   // utilizadores | pagamentos | convites | notificacoes
   const vivo = useRef(true);
   useEffect(() => { vivo.current = true; return () => { vivo.current = false; }; }, []);
   const [msg, setMsg] = useState(null);             // { tipo: "ok" | "erro", texto }
@@ -5307,6 +5388,16 @@ function AdminScreen({ onBack, onGuia }) {
   const [conv, setConv] = useState({ estado: "a_carregar", dados: null, erro: null, itens: [], mais: false });
   const seqConv = useRef(0);
   const [resolver, setResolver] = useState(null);   // { ocorrencia, motivo, aEnviar }
+
+  // ── Notificações (monitorização, falhas e auditoria do motor; só consulta e reactivar) ──
+  const [nSub, setNSub] = useState("monitorizacao");   // monitorizacao | falhas | auditoria
+  const [nMon, setNMon] = useState({ estado: "a_carregar", dados: null, erro: null });
+  const [falEstado, setFalEstado] = useState("todos"); // todos (null) | pendente | requer_revisao | resolvida
+  const [fal, setFal] = useState({ estado: "a_carregar", itens: [], mais: false, erro: null });
+  const [audUtil, setAudUtil] = useState(null);        // { id, nome } | null = todos
+  const [aud, setAud] = useState({ estado: "a_carregar", itens: [], mais: false, erro: null });
+  const [reactivar, setReactivar] = useState(null);    // { id, nome, aEnviar, erro }
+  const seqMon = useRef(0); const seqFal = useRef(0); const seqAud = useRef(0);
 
   const paginaDe = (d, itens, offset) => {
     const pg = d && d.paginacao && typeof d.paginacao === "object" ? d.paginacao : null;
@@ -5362,6 +5453,48 @@ function AdminScreen({ onBack, onGuia }) {
     const itens = primeiraLista(r.dados, ["recompensas"]);
     setConv(prev => ({ estado: "ok", erro: null, dados: r.dados, itens: offset === 0 ? itens : [...prev.itens, ...itens], mais: paginaDe(r.dados, itens, offset) }));
   };
+  const carregarMonitorizacao = async () => {
+    const n = ++seqMon.current;
+    setNMon(prev => ({ ...prev, estado: "a_carregar", erro: null }));
+    const r = admResposta(await adminMonitorizarNotificacoes());
+    if (!vivo.current || n !== seqMon.current) return;
+    setNMon(r.erro ? { estado: "erro", dados: null, erro: r.erro } : { estado: "ok", dados: r.dados, erro: null });
+  };
+  const carregarFalhas = async (offset) => {
+    const n = ++seqFal.current;
+    if (offset === 0) setFal(prev => ({ ...prev, estado: "a_carregar", erro: null }));
+    const r = admResposta(await adminListarFalhasNotificacoes({ estado: falEstado === "todos" ? null : falEstado, limite: 50, offset }));
+    if (!vivo.current || n !== seqFal.current) return;
+    if (r.erro) { setFal(prev => ({ ...prev, estado: "erro", erro: r.erro })); return; }
+    const itens = primeiraLista(r.dados, ["falhas"]);
+    const total = Number(r.dados.total);
+    setFal(prev => { const todos = offset === 0 ? itens : [...prev.itens, ...itens]; return { estado: "ok", erro: null, itens: todos, total: Number.isFinite(total) ? total : null, mais: Number.isFinite(total) ? todos.length < total : itens.length >= 50 }; });
+  };
+  const carregarAuditoria = async (offset) => {
+    const n = ++seqAud.current;
+    if (offset === 0) setAud(prev => ({ ...prev, estado: "a_carregar", erro: null }));
+    const r = admResposta(await adminListarAuditoriaNotificacoes({ utilizadorId: audUtil ? audUtil.id : null, limite: 50, offset }));
+    if (!vivo.current || n !== seqAud.current) return;
+    if (r.erro) { setAud(prev => ({ ...prev, estado: "erro", erro: r.erro })); return; }
+    const itens = primeiraLista(r.dados, ["registos"]);
+    const total = Number(r.dados.total);
+    setAud(prev => { const todos = offset === 0 ? itens : [...prev.itens, ...itens]; return { estado: "ok", erro: null, itens: todos, total: Number.isFinite(total) ? total : null, mais: Number.isFinite(total) ? todos.length < total : itens.length >= 50 }; });
+  };
+  const confirmarReactivar = async () => {
+    if (!reactivar || reactivar.aEnviar) return;
+    setReactivar(prev => ({ ...prev, aEnviar: true, erro: null }));
+    const r = admResposta(await adminReactivarNotificacao(reactivar.id));
+    if (!vivo.current) return;
+    if (r.erro) { setReactivar(prev => ({ ...prev, aEnviar: false, erro: r.erro })); return; }
+    setReactivar(null); setMsg({ tipo: "ok", texto: "Notificações reactivadas." });
+    carregarFalhas(0); // actualiza a lista depois do sucesso
+  };
+  const carregarMonRef = useRef(null); carregarMonRef.current = carregarMonitorizacao;
+  const carregarFalRef = useRef(null); carregarFalRef.current = carregarFalhas;
+  const carregarAudRef = useRef(null); carregarAudRef.current = carregarAuditoria;
+  useEffect(() => { if (aba === "notificacoes" && nSub === "monitorizacao") carregarMonRef.current(); }, [aba, nSub]);
+  useEffect(() => { if (aba === "notificacoes" && nSub === "falhas") carregarFalRef.current(0); }, [aba, nSub, falEstado]);
+  useEffect(() => { if (aba === "notificacoes" && nSub === "auditoria") carregarAudRef.current(0); }, [aba, nSub, audUtil]);
   const carregarUtilRef = useRef(null); carregarUtilRef.current = carregarUtilizadores;
   const carregarPagRef = useRef(null); carregarPagRef.current = carregarPagamentos;
   const carregarConvRef = useRef(null); carregarConvRef.current = carregarConvites;
@@ -5407,7 +5540,10 @@ function AdminScreen({ onBack, onGuia }) {
         <div style={{ padding: "0 16px 40px" }}>
           {(() => {
             const d = detalhe.estado === "ok" ? detalhe.dados : null;
-            const cond = (d && buscar(d, "condicao")) || u.condicao;
+            // A condição oficial da consulta de acesso (admin_classificar_acesso), quando feita, prevalece sobre a da lista.
+            const condClass = classificacao && classificacao.estado === "ok" ? buscar(classificacao.dados, "condicao") : null;
+            const cond = condClass || (d && buscar(d, "condicao")) || u.condicao;
+            const inicioSub = inicioSubscricao(classificacao && classificacao.estado === "ok" ? classificacao.dados : null, d, u);
             const plano = (d && buscar(d, "plano")) || u.plano;
             const ate = (d && buscar(d, "acesso_ate")) || u.acesso_ate;
             const pendente = u.tem_pagamento_pendente === true || (d && buscar(d, "tem_pagamento_pendente") === true);
@@ -5416,7 +5552,7 @@ function AdminScreen({ onBack, onGuia }) {
             const recD = d ? buscarLista(d, ["recompensas"]) : [];
             const nAprov = d ? buscar(d, "total_pagamentos_aprovados") : undefined;
             const nPend = d ? buscar(d, "total_pagamentos_pendentes") : undefined;
-            const dataDe = (o) => { const e = Object.entries(o || {}).find(([k, v]) => /^(confirmado_em|criado_em)$/.test(k) && typeof v === "string") || Object.entries(o || {}).find(([k, v]) => /_em$/.test(k) && typeof v === "string"); return e ? fmtDataLuandaCurta(e[1]) : null; };
+            const dataDe = (o) => { const e = Object.entries(o || {}).find(([k, v]) => (o.estado === "rejeitado" ? /^criado_em$/ : /^(confirmado_em|criado_em)$/).test(k) && typeof v === "string") || Object.entries(o || {}).find(([k, v]) => /_em$/.test(k) && !(o.estado === "rejeitado" && /^confirmado_em$/.test(k)) && typeof v === "string"); return e ? fmtDataLuandaCurta(e[1]) : null; };
             const titulo = (t) => <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", margin: "14px 0 8px" }}>{t}</div>;
             return (
               <>
@@ -5427,9 +5563,9 @@ function AdminScreen({ onBack, onGuia }) {
                     {cond && <Selo cor={COR_CONDICAO[cond] || "#A09880"}>{ROTULO_CONDICAO[cond] || cond}</Selo>}
                     {pendente && <Selo cor="#F59E0B">Pagamento pendente</Selo>}
                   </div>
-                  {(plano || ate) && (
+                  {(plano || ate || inicioSub) && (
                     <div style={{ fontSize: "0.82em", color: "#A09880", marginTop: 10 }}>
-                      {plano && <>Plano {trad(plano)}</>}{plano && ate && " · "}{ate && <>acesso até {fmtDataLuandaCurta(ate)}</>}
+                      {plano && <>Plano {trad(plano)}</>}{plano && inicioSub && " · "}{inicioSub && <>subscrição desde {fmtDataLuandaCurta(inicioSub)}</>}{(plano || inicioSub) && ate && " · "}{ate && <>acesso até {fmtDataLuandaCurta(ate)}</>}
                     </div>
                   )}
                 </div>
@@ -5486,15 +5622,21 @@ function AdminScreen({ onBack, onGuia }) {
     );
   }
 
-  // Totais de pagamentos por estado: só os indicadores que o backend devolve (nada é contado no dispositivo).
+  // Totais de pagamentos: só os indicadores que o backend devolve (nada é contado no dispositivo), e só os que correspondem ao
+  // filtro de estado escolhido: com um estado seleccionado mostra-se o total desse estado; sem filtro, os três e o total.
   const totaisPag = (() => {
-    const d = pags.dados; if (!d) return null;
-    const out = [];
+    const d = pags.estado === "ok" ? pags.dados : null; if (!d) return null;
     const obj = ["totais", "resumo_estados", "totais_por_estado", "resumo"].map(k => d[k]).find(v => v && typeof v === "object" && !Array.isArray(v)) || d;
-    for (const [k, v] of Object.entries(obj)) {
-      const m = /^total_?(pendentes?|aprovados?|rejeitados?)$|^(pendentes?|aprovados?|rejeitados?)$/.exec(k);
-      if (m && (typeof v === "number" || (typeof v === "string" && v !== "" && !isNaN(Number(v))))) { const nome = (m[1] || m[2]).replace(/s$/, ""); out.push([nome.charAt(0).toUpperCase() + nome.slice(1) + "s", v]); }
-    }
+    const num = (v) => (typeof v === "number" || (typeof v === "string" && v !== "" && !isNaN(Number(v)))) ? v : undefined;
+    const doEstado = (est) => { const k = Object.keys(obj).find(c => new RegExp(`^(total_)?${est}s?$`).test(c) && num(obj[c]) !== undefined); return k ? obj[k] : undefined; };
+    const pg = d.paginacao && typeof d.paginacao === "object" ? d.paginacao : {};
+    const geral = [num(pg.total), num(d.total_filtrados), num(d.total)].find(v => v !== undefined);
+    const out = [];
+    if (pagFiltro.estado === "todos") {
+      [["pendente", "Pendentes"], ["aprovado", "Aprovados"], ["rejeitado", "Rejeitados"]].forEach(([est, rot]) => { const v = doEstado(est); if (v !== undefined) out.push([rot, v]); });
+      if (geral !== undefined) out.push(["Total", geral]);
+    } else if (geral !== undefined) out.push(["Resultados", geral]);
+    else { const v = doEstado(pagFiltro.estado); if (v !== undefined) out.push([trad(pagFiltro.estado) + "s", v]); }
     return out.length ? out : null;
   })();
   const resumo = lista.resumo;
@@ -5519,7 +5661,7 @@ function AdminScreen({ onBack, onGuia }) {
         {onGuia && <button onClick={onGuia} style={{ background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.84em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", padding: "0 0 10px" }}>Como funciona este painel?</button>}
 
         <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
-          {[["utilizadores", "Utilizadores"], ["pagamentos", "Pagamentos"], ["convites", "Convites"]].map(([id, rot]) => (
+          {[["utilizadores", "Utilizadores"], ["pagamentos", "Pagamentos"], ["convites", "Convites"], ["notificacoes", "Notificações"]].map(([id, rot]) => (
             <button key={id} onClick={() => setAba(id)} style={{ flex: 1, padding: "10px 6px", borderRadius: 12, background: aba === id ? "#F59E0B" : "transparent", border: `1px solid ${aba === id ? "#F59E0B" : "#2A2A2A"}`, color: aba === id ? "#080808" : "#A09880", fontSize: "0.84em", fontWeight: 800, cursor: "pointer", fontFamily: "inherit" }}>{rot}</button>
           ))}
         </div>
@@ -5529,7 +5671,11 @@ function AdminScreen({ onBack, onGuia }) {
           <>
             <input type="text" value={pesquisa} onChange={e => setPesquisa(e.target.value)} placeholder="Pesquisar por nome, e-mail ou telefone" style={{ ...S.input, marginBottom: 12 }} />
             <div style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
-              {CONDICOES_FILTRO.map(c => { const n = c === "todos" ? null : contagem(c); return <Chip key={c} ativo={condicao === c} onClick={() => setCondicao(c)}>{ROTULO_CONDICAO[c] || c}{n !== null ? ` (${n})` : ""}</Chip>; })}
+              {CONDICOES_FILTRO.filter(c => c !== "pagamento_pendente").map(c => { const n = c === "todos" ? null : contagem(c); return <Chip key={c} ativo={condicao === c} onClick={() => setCondicao(c)}>{ROTULO_CONDICAO[c] || c}{n !== null ? ` (${n})` : ""}</Chip>; })}
+            </div>
+            <div style={{ fontSize: "0.68em", fontWeight: 700, letterSpacing: "0.1em", color: "#9F9582", marginBottom: 6 }}>PAGAMENTOS (À PARTE DA CONDIÇÃO)</div>
+            <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+              <Chip ativo={condicao === "pagamento_pendente"} onClick={() => setCondicao(c => c === "pagamento_pendente" ? "todos" : "pagamento_pendente")}>Com pagamento pendente{resumo && resumo.total_com_pagamento_pendente != null ? ` (${resumo.total_com_pagamento_pendente})` : ""}</Chip>
             </div>
             {resumo && lista.estado === "ok" && (
               <div style={{ fontSize: "0.78em", color: "#8A8070", marginBottom: 12, lineHeight: 1.6 }}>
@@ -5553,9 +5699,9 @@ function AdminScreen({ onBack, onGuia }) {
                     {u.tem_pagamento_pendente === true && <Selo cor="#F59E0B">Pagamento pendente</Selo>}
                   </div>
                 </div>
-                {(u.plano || u.acesso_ate) && (
+                {(u.plano || u.acesso_ate || inicioSubscricao(u)) && (
                   <div style={{ fontSize: "0.74em", color: "#8A8070", marginTop: 8, lineHeight: 1.6 }}>
-                    {u.plano && <>Plano {trad(u.plano)}</>}{u.plano && u.acesso_ate && " · "}{u.acesso_ate && <>até {fmtDataLuandaCurta(u.acesso_ate)}</>}
+                    {u.plano && <>Plano {trad(u.plano)}</>}{u.plano && inicioSubscricao(u) && " · "}{inicioSubscricao(u) && <>desde {fmtDataLuandaCurta(inicioSubscricao(u))}</>}{(u.plano || inicioSubscricao(u)) && u.acesso_ate && " · "}{u.acesso_ate && <>até {fmtDataLuandaCurta(u.acesso_ate)}</>}
                   </div>
                 )}
               </button>
@@ -5579,7 +5725,7 @@ function AdminScreen({ onBack, onGuia }) {
             </div>
             <div style={{ fontSize: "0.68em", fontWeight: 700, letterSpacing: "0.1em", color: "#9F9582", marginBottom: 6 }}>ORIGEM</div>
             <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
-              {[["todos", "Todas"], ["manual", "Manual"], ["bai_paga", "BAI Paga"], ["historico_nao_classificado", "Histórico anterior à integração"]].map(([id, rot]) => <Chip key={id} ativo={pagFiltro.origem === id} onClick={() => setPagFiltro(f => ({ ...f, origem: id }))}>{rot}</Chip>)}
+              {[["todos", "Todas"], ["manual", "Histórico manual"], ["bai_paga", "BAI Paga"], ["historico_nao_classificado", "Histórico anterior à integração"]].map(([id, rot]) => <Chip key={id} ativo={pagFiltro.origem === id} onClick={() => setPagFiltro(f => ({ ...f, origem: id }))}>{rot}</Chip>)}
             </div>
             {pags.estado === "erro" && caixaErro(pags.erro, () => carregarPagamentos(0))}
             {pags.estado === "a_carregar" && pags.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>A carregar pagamentos…</div>}
@@ -5601,9 +5747,9 @@ function AdminScreen({ onBack, onGuia }) {
                     <Selo cor={COR_ESTADO_PAG[est] || "#A09880"}>{trad(est) || "—"}</Selo>
                   </div>
                   <div style={{ fontSize: "0.78em", color: "#A09880", lineHeight: 1.7 }}>
-                    {cliente && <b style={{ color: "#E8E0D0" }}>{cliente}</b>}{cliente && " · "}{origem}<br/>
+                    <b style={{ color: cliente ? "#E8E0D0" : "#8A8070" }}>{cliente || "Conta indisponível"}</b> · {origem}<br/>
                     {bai && (p.entidade != null || p.referencia_numero != null) && <>{p.entidade != null && <>Entidade {String(p.entidade)}</>}{p.entidade != null && p.referencia_numero != null && " · "}{p.referencia_numero != null && <>Ref. {String(p.referencia_numero)}</>}<br/></>}
-                    {p.confirmado_em ? <>Confirmado: {fmtDataHoraLuanda(p.confirmado_em)}</> : <>Criado: {p.criado_em ? fmtDataHoraLuanda(p.criado_em) : "—"}{est === "pendente" && p.expira_em && <> · Expira: {fmtDataHoraLuanda(p.expira_em)}</>}</>}
+                    {p.confirmado_em && est !== "rejeitado" ? <>Confirmado: {fmtDataHoraLuanda(p.confirmado_em)}</> : <>Criado: {p.criado_em ? fmtDataHoraLuanda(p.criado_em) : "—"}{est === "pendente" && p.expira_em && <> · Expira: {fmtDataHoraLuanda(p.expira_em)}</>}</>}
                   </div>
                 </div>
               );
@@ -5628,7 +5774,12 @@ function AdminScreen({ onBack, onGuia }) {
                 {conv.dados.indicadores && typeof conv.dados.indicadores === "object" && (
                   <div style={cartao}>
                     <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>INDICADORES</div>
-                    <ListaCampos obj={ordenarIndicadores(conv.dados.indicadores)} />
+                    {agruparIndicadores(conv.dados.indicadores).map(([t, o]) => (
+                      <div key={t} style={{ marginTop: 8 }}>
+                        <div style={{ fontSize: "0.66em", fontWeight: 700, letterSpacing: "0.08em", color: "#9F9582", marginBottom: 2 }}>{t}</div>
+                        <ListaCampos obj={o} />
+                      </div>
+                    ))}
                     <div style={{ fontSize: "0.72em", color: "#8A8070", lineHeight: 1.5, marginTop: 8 }}>O valor bruto dos pagamentos associados não é lucro líquido.</div>
                   </div>
                 )}
@@ -5649,13 +5800,134 @@ function AdminScreen({ onBack, onGuia }) {
                 })}
                 <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", margin: "14px 0 8px" }}>RECOMPENSAS</div>
                 {conv.itens.length === 0 && conv.estado === "ok" && <div style={{ fontSize: "0.84em", color: "#8A8070" }}>Nenhuma recompensa com este filtro.</div>}
-                {conv.itens.map((r, n) => <div key={r.id || n} style={cartao}><ListaCampos obj={r} /></div>)}
+                {conv.itens.map((r, n) => (
+                  <div key={r.id || n} style={cartao}>
+                    {typeof r.estado === "string" && <div style={{ marginBottom: 6 }}><Selo cor={r.estado === "anulada" ? "#EF4444" : r.estado === "disponivel" ? "#22C55E" : "#F59E0B"}>{humano(r.estado)}</Selo></div>}
+                    <ListaCampos obj={r} omitir={["estado"]} />
+                  </div>
+                ))}
                 {maisBtn(conv.estado === "ok" && conv.mais, carregarConvites, conv.itens.length)}
               </>
             )}
           </>
         )}
+
+        {/* ── Notificações ── */}
+        {aba === "notificacoes" && (
+          <>
+            <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
+              {[["monitorizacao", "Monitorização"], ["falhas", "Falhas"], ["auditoria", "Auditoria"]].map(([id, rot]) => <Chip key={id} ativo={nSub === id} onClick={() => setNSub(id)}>{rot}</Chip>)}
+            </div>
+
+            {nSub === "monitorizacao" && (
+              <>
+                {nMon.estado === "erro" && caixaErro(nMon.erro, carregarMonitorizacao)}
+                {nMon.estado === "a_carregar" && !nMon.dados && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>A carregar…</div>}
+                {nMon.dados && (() => {
+                  const d = nMon.dados;
+                  const simples = Object.fromEntries(Object.entries(d).filter(([k, v]) => v === null || typeof v !== "object"));
+                  const compostos = Object.entries(d).filter(([k, v]) => v && typeof v === "object" && !CHAVE_TECNICA.test(k));
+                  return (
+                    <>
+                      <div style={cartao}><div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>ESTADO DO MOTOR</div><ListaCampos obj={simples} /></div>
+                      {compostos.map(([k, v]) => (
+                        <div key={k} style={cartao}>
+                          <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>{rotuloChave(k).toUpperCase()}</div>
+                          {Array.isArray(v) ? (v.length === 0 ? <div style={{ fontSize: "0.82em", color: "#8A8070" }}>Sem registos.</div> : v.slice(0, 20).map((it, n) => <div key={n} style={{ background: "#0A0A0A", border: "1px solid #161616", borderRadius: 10, padding: "6px 10px", marginBottom: 6 }}>{it && typeof it === "object" ? <ListaCampos obj={it} profundidade={1} /> : <span style={{ fontSize: "0.82em", color: "#E8E0D0" }}>{String(it)}</span>}</div>)) : <ListaCampos obj={v} profundidade={1} />}
+                        </div>
+                      ))}
+                    </>
+                  );
+                })()}
+              </>
+            )}
+
+            {nSub === "falhas" && (
+              <>
+                <div style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
+                  {[["todos", "Todas"], ["pendente", "Pendentes"], ["requer_revisao", "Requerem revisão"], ["resolvida", "Resolvidas"]].map(([id, rot]) => <Chip key={id} ativo={falEstado === id} onClick={() => setFalEstado(id)}>{rot}</Chip>)}
+                </div>
+                {fal.estado === "ok" && fal.total != null && <div style={{ fontSize: "0.78em", color: "#8A8070", marginBottom: 10 }}>Total: <b style={{ color: "#E8E0D0" }}>{fal.total}</b></div>}
+                {fal.estado === "erro" && caixaErro(fal.erro, () => carregarFalhas(0))}
+                {fal.estado === "a_carregar" && fal.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>A carregar falhas…</div>}
+                {fal.estado === "ok" && fal.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>Sem falhas.</div>}
+                {fal.itens.map((f, n) => {
+                  const achar = (re) => { const k = Object.keys(f).find(c => re.test(c) && !CHAVE_TECNICA.test(c) && f[c] !== null && typeof f[c] !== "object"); return k ? f[k] : undefined; };
+                  const idUtil = f.utilizador_id || f.user_id || f.perfil_id || null;
+                  const nome = achar(/^(user_|utilizador_)?nome$/) || achar(/email|contacto|telefone/);
+                  const dt = (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T/.test(v)) ? fmtDataHoraLuanda(v) : v;
+                  const linhas = [
+                    ["Utilizador", nome],
+                    ["Condição de acesso", (() => { const c = achar(/condicao/); return c ? (ROTULO_CONDICAO[c] || humano(c)) : undefined; })()],
+                    ["Tentativas", achar(/^(?!.*proxim).*tentativa/)],
+                    ["Erro", achar(/erro/)],
+                    ["Última avaliação", dt(achar(/ultima.*avalia|avalia.*ultima/))],
+                    ["Próxima tentativa", dt(achar(/proxim/))],
+                  ].filter(([, v]) => v !== undefined && v !== "");
+                  const est = achar(/^estado$/);
+                  return (
+                    <div key={idUtil || n} style={cartao}>
+                      {est && <div style={{ marginBottom: 6 }}><Selo cor={est === "resolvida" ? "#22C55E" : est === "requer_revisao" ? "#EF4444" : "#F59E0B"}>{est === "requer_revisao" ? "Requer revisão" : humano(est)}</Selo></div>}
+                      {linhas.map(([k, v]) => (
+                        <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: 12, padding: "5px 0", borderBottom: "1px solid #161616", fontSize: "0.82em" }}>
+                          <span style={{ color: "#8A8070", flexShrink: 0 }}>{k}</span><span style={{ color: "#E8E0D0", fontWeight: 600, textAlign: "right", wordBreak: "break-word" }}>{String(v)}</span>
+                        </div>
+                      ))}
+                      <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                        {idUtil && <button onClick={() => { setAudUtil({ id: idUtil, nome: nome || "Utilizador" }); setNSub("auditoria"); }} style={{ flex: 1, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 10, padding: 10, color: "#A09880", fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit" }}>Ver auditoria</button>}
+                        {f.pode_reactivar === true && idUtil && <button onClick={() => setReactivar({ id: idUtil, nome: nome || "este utilizador", aEnviar: false, erro: null })} style={{ flex: 1, background: "transparent", border: "1px solid #F59E0B80", borderRadius: 10, padding: 10, color: "#F59E0B", fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit" }}>Reactivar</button>}
+                      </div>
+                    </div>
+                  );
+                })}
+                {maisBtn(fal.estado === "ok" && fal.mais, carregarFalhas, fal.itens.length)}
+              </>
+            )}
+
+            {nSub === "auditoria" && (
+              <>
+                {audUtil && (
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10, fontSize: "0.82em", color: "#A09880" }}>
+                    <span>Utilizador: <b style={{ color: "#E8E0D0" }}>{audUtil.nome}</b></span>
+                    <button onClick={() => setAudUtil(null)} style={{ background: "transparent", border: "none", color: "#F59E0B", fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>Ver todos</button>
+                  </div>
+                )}
+                {aud.estado === "ok" && aud.total != null && <div style={{ fontSize: "0.78em", color: "#8A8070", marginBottom: 10 }}>Total: <b style={{ color: "#E8E0D0" }}>{aud.total}</b></div>}
+                {aud.estado === "erro" && caixaErro(aud.erro, () => carregarAuditoria(0))}
+                {aud.estado === "a_carregar" && aud.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>A carregar auditoria…</div>}
+                {aud.estado === "ok" && aud.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>Sem registos.</div>}
+                {aud.itens.map((a, n) => (
+                  <div key={a.id || n} style={cartao}>
+                    <div style={{ color: "#E8E0D0", fontWeight: 800, fontSize: "0.9em", marginBottom: 6 }}>{humano(a.accao)}</div>
+                    <div style={{ fontSize: "0.78em", color: "#A09880", lineHeight: 1.7 }}>
+                      Administrador: <b style={{ color: "#E8E0D0" }}>{a.admin_nome || "—"}</b><br/>
+                      Utilizador: <b style={{ color: "#E8E0D0" }}>{a.user_nome || "Conta indisponível"}</b><br/>
+                      {humano(a.estado_anterior)} → <b style={{ color: "#E8E0D0" }}>{humano(a.estado_novo)}</b><br/>
+                      {a.registado_em ? fmtDataHoraLuanda(a.registado_em) : "—"}
+                    </div>
+                  </div>
+                ))}
+                {maisBtn(aud.estado === "ok" && aud.mais, carregarAuditoria, aud.itens.length)}
+              </>
+            )}
+          </>
+        )}
       </div>
+
+      {/* Confirmação antes de reactivar as notificações de um utilizador */}
+      {reactivar && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 300 }}>
+          <div style={{ width: "100%", maxWidth: 480, background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "24px 20px 32px" }}>
+            <div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 8 }}>Reactivar as notificações?</div>
+            <p style={{ fontSize: "0.84em", color: "#A09880", lineHeight: 1.6, marginBottom: 12 }}>Vais reactivar as notificações de <b style={{ color: "#E8E0D0" }}>{reactivar.nome}</b>.</p>
+            {reactivar.erro && caixaErro(reactivar.erro)}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button onClick={() => setReactivar(null)} disabled={reactivar.aEnviar} style={{ flex: 1, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 12, padding: 13, color: "#A09880", fontWeight: 700, cursor: "pointer", fontFamily: "inherit" }}>Cancelar</button>
+              <button onClick={confirmarReactivar} disabled={reactivar.aEnviar} style={{ flex: 1, ...S.btn, opacity: reactivar.aEnviar ? 0.5 : 1 }}>{reactivar.aEnviar ? "A reactivar…" : "Confirmar"}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Confirmação antes de resolver uma ocorrência */}
       {resolver && (
@@ -6704,7 +6976,7 @@ export default function App() {
     // Aguarda a gravação do estado (debounce de 1,2 s) para o servidor ler o consentimento actual.
     const t = setTimeout(async () => {
       const r = await registarLembreteDiario(valor);
-      if (r && r.criada) {
+      if (r && (r.criada || r.gerido_pelo_novo_motor === true)) {
         const lista = await carregarNotificacoes(userId);
         if (lista) setNotificacoes(lista);
       }
