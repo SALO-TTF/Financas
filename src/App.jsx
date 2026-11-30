@@ -22,7 +22,7 @@ guardarOrigemDoUrl();
 
 // ── Contactos da Klaco (fonte única; evita endereços duplicados pela app) ──────
 const CONTACTOS = {
-  invoice: "invoice@klaco.app",     // pagamentos, comprovativos e faturas
+  invoice: "invoice@klaco.app",     // pagamentos e faturas
   comercial: "comercial@klaco.app", // sugestões, elogios, informação e assuntos comerciais
   suporte: "suporte@klaco.app",     // problemas técnicos, bugs e dificuldades de utilização
   whatsapp: "244952272299",         // internacional, para wa.me
@@ -465,100 +465,6 @@ async function registarLembreteDiario(valor) {
     return data || null;
   } catch (e) { console.error("registar_lembrete_diario:", e); return null; }
 }
-
-// ── Admin: data do último pagamento aprovado (só leitura; o servidor verifica is_admin) ──
-// A RPC mantém o nome admin_inicio_plano; devolve { ok, data: "AAAA-MM-DD" (Africa/Luanda) | null }.
-// (SQL em supabase/sql-para-revisao/20261116090200_admin_inicio_plano.sql — executar manualmente.)
-async function obterUltimoPagamentoConfirmado(userId) {
-  try {
-    const { data, error } = await supabase.rpc("admin_inicio_plano", { p_user_id: userId });
-    if (error) { console.error("admin_inicio_plano:", error.message); return null; }
-    return data?.ok === true ? data : null;
-  } catch (e) { console.error("admin_inicio_plano:", e); return null; }
-}
-
-// ── Admin: listar utilizadores e ativar pagamento via Edge Function ────────────
-// A segurança está na Edge Function (verifica is_admin). Aqui só usamos a sessão
-// autenticada — NUNCA service_role. Não chamamos a RPC ativar_pagamento diretamente.
-async function listarPerfis() {
-  // Listagem administrativa via Edge Function segura (verifica is_admin no backend).
-  // NÃO lê a tabela perfis diretamente — isso violaria o RLS (cada user só vê o seu).
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) { console.error("listarPerfis: sem sessão"); return []; }
-  // Enviar o JWT da sessão explicitamente no header Authorization (a função exige verify_jwt).
-  const { data, error } = await supabase.functions.invoke("admin-listar-utilizadores", {
-    headers: { Authorization: `Bearer ${session.access_token}` },
-  });
-  if (error) { console.error("admin-listar-utilizadores:", error.message || error); return []; }
-  // A Edge Function devolve a lista; aceitar tanto array direto como { data: [...] }
-  const lista = Array.isArray(data) ? data : (data?.data || data?.utilizadores || []);
-  return lista;
-}
-
-// (A antiga ativação manual de acesso por Edge Function foi removida: o painel não altera o acesso nem os períodos de nenhum utilizador.)
-
-// ── Fluxo de pagamentos PENDENTES (solicitação → aprovação/rejeição) ───────────
-// Cliente cria uma solicitação (não ativa nada). Admin aprova/rejeita via Edge Function.
-
-// Cliente: criar solicitação de pagamento (chama a RPC criar_solicitacao_pagamento).
-// NÃO ativa a conta — só regista um pedido com status 'pendente'.
-async function criarSolicitacaoPagamento({ plano, valor, dentroTrial }) {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) return { ok: false, erro: "Sessão expirada. Entra de novo." };
-  const { data, error } = await supabase.rpc("criar_solicitacao_pagamento", {
-    p_plano: plano,
-    p_valor: valor,
-    p_dentro_trial: !!dentroTrial,
-  });
-  if (error) {
-    console.error("criar_solicitacao_pagamento:", error.message || error);
-    return { ok: false, erro: error.message || "Não foi possível enviar a solicitação." };
-  }
-  return { ok: true, data };
-}
-
-// Admin: listar pagamentos pendentes (Edge Function segura, verifica is_admin).
-async function listarPagamentosPendentes() {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) { console.error("listarPagamentosPendentes: sem sessão"); return []; }
-  const { data, error } = await supabase.functions.invoke("admin-listar-pagamentos-pendentes", {
-    headers: { Authorization: `Bearer ${session.access_token}` },
-    body: {},
-  });
-  if (error) { console.error("admin-listar-pagamentos-pendentes:", error.message || error); return []; }
-  return data?.pagamentos || (Array.isArray(data) ? data : []);
-}
-
-// Admin: aprovar uma solicitação (Edge Function → aprovar_solicitacao_pagamento no servidor).
-async function aprovarSolicitacao(pagamento_id) {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) return { ok: false, erro: "Sessão expirada. Entra de novo." };
-  const { data, error } = await supabase.functions.invoke("admin-aprovar-solicitacao-pagamento", {
-    headers: { Authorization: `Bearer ${session.access_token}` },
-    body: { pagamento_id },
-  });
-  if (error) {
-    console.error("admin-aprovar-solicitacao-pagamento:", error.message || error);
-    // Mostra o motivo enviado pelo servidor (ex.: montante inválido), quando existir.
-    let msg = error.message || "Falha ao aprovar.";
-    try { const corpo = await error.context?.json?.(); if (corpo?.error) msg = corpo.error; } catch (e) {}
-    return { ok: false, erro: msg };
-  }
-  return { ok: true, data };
-}
-
-// Admin: rejeitar uma solicitação (Edge Function segura).
-async function rejeitarSolicitacao(pagamento_id) {
-  const { data: { session } } = await supabase.auth.getSession();
-  if (!session?.access_token) return { ok: false, erro: "Sessão expirada. Entra de novo." };
-  const { data, error } = await supabase.functions.invoke("admin-rejeitar-solicitacao-pagamento", {
-    headers: { Authorization: `Bearer ${session.access_token}` },
-    body: { pagamento_id },
-  });
-  if (error) { console.error("admin-rejeitar-solicitacao-pagamento:", error.message || error); return { ok: false, erro: error.message || "Falha ao rejeitar." }; }
-  return { ok: true, data };
-}
-
 
 // ══ Pagamentos BAI Paga, condição de acesso e convites (contratos do backend; nada aqui decide acesso) ═══════════
 // O frontend só PEDE e MOSTRA. Referências, valores, estados, confirmações, recompensas e acesso vêm do servidor.
@@ -2247,7 +2153,7 @@ function SuporteModal({ onFechar }) {
       <div style={{ width: "100%", maxWidth: 480, background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "28px 20px 36px", maxHeight: "88vh", overflowY: "auto" }}>
         <div style={{ fontSize: "1.1em", fontWeight: 800, color: "#E8E0D0", marginBottom: 6 }}>Suporte e dúvidas</div>
         <p style={{ color: "#8A8070", fontSize: "0.85em", lineHeight: 1.5, marginBottom: 18 }}>Escolhe o contacto certo para o que precisas.</p>
-        <LinhaContacto icone="list" titulo="Pagamentos e comprovativos" endereco={CONTACTOS.invoice} href={`mailto:${CONTACTOS.invoice}`} />
+        <LinhaContacto icone="list" titulo="Pagamentos e faturas" endereco={CONTACTOS.invoice} href={`mailto:${CONTACTOS.invoice}`} />
         <LinhaContacto icone="bulb" titulo="Sugestões, elogios, pedidos de informação e assuntos comerciais" endereco={CONTACTOS.comercial} href={`mailto:${CONTACTOS.comercial}`} />
         <LinhaContacto icone="wrench" titulo="Problemas técnicos, bugs e dificuldades de utilização" endereco={CONTACTOS.suporte} href={`mailto:${CONTACTOS.suporte}`} />
         <LinhaContacto icone="chat" titulo="WhatsApp" endereco={CONTACTOS.whatsappTexto} href={`https://wa.me/${CONTACTOS.whatsapp}`} externo />
@@ -2414,7 +2320,7 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
 
         {isAdmin && (
           <GrupoConfig titulo="ADMINISTRAÇÃO">
-            <LinhaConfig icone="wrench" titulo="Painel de administração" sub="Gerir utilizadores e confirmar pagamentos" onClick={onOpenAdmin} ultimo />
+            <LinhaConfig icone="wrench" titulo="Painel de administração" sub="Utilizadores, pagamentos e convites" onClick={onOpenAdmin} ultimo />
           </GrupoConfig>
         )}
 
@@ -2995,20 +2901,18 @@ const GUIAS = [
   {
     // Só aparece quando o servidor indica o pagamento por referência (modo bai_paga). Abre sozinho no ecrã de
     // pagamento (semAuto: nunca no painel) e fica sempre acessível em «Como pagar?» e nas Definições.
-    id: "pagamento-referencia", versao: 1, funcionalidade: "pagamento-referencia", ecra: null, requer: "pagamentos", semAuto: true,
+    id: "pagamento-referencia", versao: 2, funcionalidade: "pagamento-referencia", ecra: null, requer: "pagamentos", semAuto: true,
     titulo: "Como pagar por referência",
     descricao: "Do plano à confirmação, passo a passo.",
     passos: [
       { titulo: "1. Escolhe o plano", texto: "Escolhe entre o plano Mensal e o Anual. Os valores mostrados vêm sempre do servidor da Klaco." },
-      { titulo: "2. Confirma o valor", texto: "Vê o valor exacto antes de continuares. É esse valor, sem mais nem menos, que tens de pagar." },
-      { titulo: "3. Gera ou recupera a referência", texto: "Toca em «Gerar referência». Se já tiveres uma por pagar, a Klaco mostra essa mesma referência em vez de criar outra." },
-      { titulo: "4. Copia a entidade e a referência", texto: "Usa os botões «Copiar». A referência é um texto: os zeros do início contam e não podem ser retirados." },
-      { titulo: "5. Faz o pagamento", texto: "Paga o valor exacto num canal que aceite pagamentos por referência, com a entidade e a referência que copiaste." },
-      { titulo: "6. Aguarda a confirmação automática", texto: "Não precisas de enviar comprovativo. Quando o pagamento for confirmado pelo servidor, o teu acesso é actualizado sozinho." },
-      { titulo: "7. Consulta o estado", texto: "Toca em «Consultar estado» quando quiseres. A Klaco também verifica de tempos a tempos enquanto estás neste ecrã." },
-      { titulo: "8. Recupera pedidos pendentes", texto: "Se saíres do ecrã ou trocares de aparelho, volta a abrir o pagamento: a referência por pagar aparece de novo." },
-      { titulo: "9. Se a referência expirar", texto: "Passada a data, a Klaco confirma primeiro com o servidor. Só depois de a referência ficar encerrada podes gerar uma nova. Não pagues uma referência expirada." },
-      { titulo: "10. Precisas de ajuda?", texto: `Fala com o suporte: ${CONTACTOS.suporte} ou WhatsApp ${CONTACTOS.whatsappTexto}.` },
+      { titulo: "2. Gera ou recupera a referência", texto: "Toca em «Gerar referência». Se já tiveres uma por pagar, a Klaco mostra essa mesma referência em vez de criar outra." },
+      { titulo: "3. Copia a entidade e a referência", texto: "Vês o plano, o valor a pagar, o beneficiário, a entidade e a referência. Usa os botões «Copiar»: a referência é um texto e os zeros do início contam." },
+      { titulo: "4. Faz o pagamento", texto: "Paga o valor exacto num canal que aceite pagamentos por referência, com a entidade e a referência que copiaste. A validade da referência aparece em letra pequena." },
+      { titulo: "5. Aguarda a confirmação automática", texto: "Não precisas de enviar comprovativo. A Klaco verifica sozinha enquanto estás neste ecrã. Quando o pagamento for confirmado, aparece «Pagamento confirmado» com a nova validade e abres o Dashboard." },
+      { titulo: "6. Se saíres do ecrã", texto: "Volta a abrir o pagamento: a referência por pagar aparece de novo. Se mudares de plano com uma referência pendente, a Klaco mantém a referência existente." },
+      { titulo: "7. Se a referência expirar", texto: "Passada a validade, a Klaco confirma primeiro com o servidor. Só depois de a referência ficar encerrada podes gerar uma nova. Não pagues uma referência expirada." },
+      { titulo: "8. Precisas de ajuda?", texto: "Em Definições encontras os contactos do suporte da Klaco." },
     ],
   },
   {
@@ -3030,18 +2934,18 @@ const GUIAS = [
     ],
   },
   {
-    id: "administracao", versao: 1, funcionalidade: "administracao", ecra: "admin", requer: "admin",
+    id: "administracao", versao: 2, funcionalidade: "administracao", ecra: "admin", requer: "admin",
     titulo: "Guia do painel de administração",
     descricao: "Condições, pagamentos, convites e limites do painel.",
     passos: [
-      { titulo: "Condições dos utilizadores", texto: "Administrador, teste em curso, teste terminado, subscrição activa, acesso por recompensa, acesso expirado e requer verificação. A condição vem do servidor." },
-      { titulo: "Acesso não é pagamento pendente", texto: "Um utilizador pode ter a subscrição activa e, ao mesmo tempo, uma renovação por pagar. «Pagamento pendente» é um filtro à parte, não uma condição." },
-      { titulo: "Pesquisa e filtros", texto: "A pesquisa, os filtros e as páginas são feitos pelo servidor. Pesquisa por nome, e-mail ou telefone e usa «Mais» para ver mais resultados." },
-      { titulo: "Histórico de pagamentos", texto: "Filtra por estado e origem. Pagamentos antigos sem origem identificada aparecem como «não classificado»: não são assumidos como manuais." },
-      { titulo: "Estados das referências", texto: "Pendente, aprovado e rejeitado. A confirmação é automática e vem do servidor; o painel não confirma nem altera pagamentos." },
-      { titulo: "Monitorização das recompensas", texto: "Mostra códigos, convidados, recompensas por estado e o valor bruto dos pagamentos associados. O valor bruto não é lucro líquido." },
-      { titulo: "Tratamento de ocorrências", texto: "Só podes resolver ocorrências de anulação elegíveis, com um motivo de 10 a 1000 caracteres e depois de confirmares." },
-      { titulo: "O que o painel não faz", texto: "Não confirma pagamentos, não faz reembolsos, não atribui recompensas nem altera o acesso de ninguém. As falhas técnicas ficam como tal." },
+      { titulo: "Lista de utilizadores", texto: "Cada cartão mostra o nome, o contacto, a condição, o plano e a validade do acesso, quando existem. A condição vem do servidor: administrador, teste em curso, teste terminado, subscrição activa, acesso por recompensa, acesso expirado ou requer verificação." },
+      { titulo: "Pagamento pendente não é uma condição", texto: "Um utilizador pode ter a subscrição activa e uma renovação por pagar. «Pagamento pendente» aparece à parte, como filtro e etiqueta." },
+      { titulo: "Pesquisa, filtros e páginas", texto: "A pesquisa, os filtros e as páginas são feitos pelo servidor. Pesquisa por nome, e-mail ou telefone e usa «Mais» para ver mais resultados." },
+      { titulo: "Consulta de um utilizador", texto: "Mostra a identificação, a condição, o plano e a validade, os pagamentos e as recompensas. «Consultar condição de acesso» é só uma consulta: não altera nada." },
+      { titulo: "Pagamentos", texto: "Mostra o cliente, o valor, o plano, a origem, o estado e a data. Filtra por estado e origem. Os pagamentos anteriores à integração aparecem como «Histórico anterior à integração»: não são assumidos como manuais." },
+      { titulo: "Convites", texto: "Mostra o estado do programa, os convites, os convidados que pagaram e os meses em validação, disponíveis, utilizados e anulados. O valor bruto dos pagamentos não é lucro líquido." },
+      { titulo: "Ocorrências", texto: "Só podes resolver ocorrências de anulação elegíveis, com um motivo de 10 a 1000 caracteres e depois de confirmares. As falhas técnicas ficam como tal." },
+      { titulo: "O que o painel não faz", texto: "Não confirma pagamentos, não faz reembolsos, não atribui recompensas nem altera o acesso de ninguém." },
     ],
   },
 ];
@@ -3944,7 +3848,7 @@ const ESTADO_PAGAMENTO = {
   falhado: { txt: "Pagamento falhado", cor: "#EF4444" }, cancelado: { txt: "Pedido cancelado", cor: "#EF4444" },
 };
 const estadoAberto = (e) => e === "a_criar" || e === "pendente";
-function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onComoPagar }) {
+function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onAtualizarCfg }) {
   const [pedido, setPedido] = useState(null);
   const [aviso, setAviso] = useState(null);          // { tipo: "ok" | "info" | "erro", texto }
   const [aOcupar, setAOcupar] = useState(false);
@@ -3957,9 +3861,12 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onC
   const confirmou = useRef(false);
   const pedidoRef = useRef(null); pedidoRef.current = pedido;
   const onConfirmadoRef = useRef(onConfirmado); onConfirmadoRef.current = onConfirmado;
+  const onAtualizarCfgRef = useRef(onAtualizarCfg); onAtualizarCfgRef.current = onAtualizarCfg;
   const valido = (r) => vivo.current && (!r.uid || r.uid === uid); // resposta de outra sessão/conta é ignorada
 
   const aplicar = (i) => {
+    // Há (ou passou a haver) um pedido: a configuração oficial é relida para refletir o pedido pendente se o cliente mudar de plano e voltar.
+    if (i.pedido && !pedidoRef.current && onAtualizarCfgRef.current) onAtualizarCfgRef.current();
     if (i.pedido) setPedido(i.pedido);
     const agu = (i.pedido && i.pedido.estado_apresentacao === "aguardar_confirmacao_expiracao") || i.tipo === "aguardar";
     setAguardaExp(!!agu);
@@ -4037,11 +3944,13 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onC
     if (ok) { setCopiado(chave); setTimeout(() => { if (vivo.current) setCopiado(null); }, 2000); }
   };
 
-  const est = pedido ? (ESTADO_PAGAMENTO[pedido.estado] || { txt: "Estado por confirmar", cor: "#A09880" }) : null;
   const expiraPassou = pedido && pedido.expira_em && estadoAberto(pedido.estado) && new Date(pedido.expira_em).getTime() < Date.now();
   const emEspera = !!pedido && estadoAberto(pedido.estado) && (aguardaExp || expiraPassou);
   const referenciaValida = !!pedido && (estadoAberto(pedido.estado) || pedido.estado === "pago");
   const podeNova = !pedido || ["expirado", "falhado", "cancelado"].includes(pedido.estado);
+  // O plano e o valor mostrados são os do pedido existente (se o cliente mudou de plano com uma referência pendente, não se troca).
+  const planoMostrado = pedido && (pedido.plano === "anual" || pedido.plano === "mensal") ? pedido.plano : plano;
+  const outroPlano = !!pedido && estadoAberto(pedido.estado) && planoMostrado !== plano;
   const caixaAviso = aviso && (
     <div role="status" style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5,
       background: aviso.tipo === "erro" ? "#EF444422" : aviso.tipo === "ok" ? "#22C55E22" : "#F59E0B1F", color: aviso.tipo === "erro" ? "#EF4444" : aviso.tipo === "ok" ? "#22C55E" : "#F59E0B" }}>{aviso.texto}</div>
@@ -4052,7 +3961,7 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onC
     </div>
   );
   const btnCopiar = (chave, texto) => (
-    <button onClick={() => copiar(chave, texto)} style={{ marginLeft: 8, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 8, padding: "4px 10px", color: "#F59E0B", fontSize: "0.72em", cursor: "pointer", fontFamily: "inherit", fontWeight: 700 }}>
+    <button onClick={() => copiar(chave, texto)} style={{ marginLeft: 8, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 8, padding: "4px 10px", color: "#F59E0B", fontSize: "0.72em", cursor: "pointer", fontFamily: "inherit" }}>
       {copiado === chave ? "Copiado" : "Copiar"}
     </button>
   );
@@ -4062,25 +3971,28 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onC
         <button onClick={onVoltar} style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginBottom: 16, padding: 0 }}>‹ Mudar de plano</button>
         <div style={{ ...S.logo, marginBottom: 4, fontSize: "1.1em" }}>Pagamento por referência</div>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, paddingBottom: 12, borderBottom: "1px solid #1A1A1A" }}>
-          <span style={{ color: "#A09880", fontSize: "0.88em" }}>Plano {plano === "anual" ? "Anual" : "Mensal"}</span>
-          <span style={{ color: "#F59E0B", fontSize: "1.1em", fontWeight: 800 }}>{pedido && pedido.valor != null ? fmtValorKz(pedido.valor, pedido.moeda) : (preco ? fmtValorKz(preco.valor, preco.moeda) : "—")}</span>
+          <span style={{ color: "#A09880", fontSize: "0.88em" }}>Plano {planoMostrado === "anual" ? "Anual" : "Mensal"}</span>
+          <span style={{ textAlign: "right" }}>
+            <span style={{ display: "block", color: "#8A8070", fontSize: "0.68em", fontWeight: 600 }}>Valor a pagar</span>
+            <span style={{ color: "#F59E0B", fontSize: "1.1em", fontWeight: 800 }}>{pedido && pedido.valor != null ? fmtValorKz(pedido.valor, pedido.moeda) : (preco ? fmtValorKz(preco.valor, preco.moeda) : "—")}</span>
+          </span>
         </div>
         {caixaAviso}
+        {outroPlano && (
+          <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>
+            Já tens uma referência pendente do plano {planoMostrado === "anual" ? "Anual" : "Mensal"}. Para mudares de plano, espera que expire.
+          </div>
+        )}
         {aProcurar && !pedido && <div style={{ color: "#A09880", fontSize: "0.9em", marginBottom: 16 }}>A verificar se já tens uma referência…</div>}
 
         {!pedido && !aProcurar && (
-          <>
-            <p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 16 }}>
-              Geramos uma referência para este plano. Depois pagas num canal que aceite pagamentos por referência e o acesso é activado automaticamente.
-            </p>
-            {cfg.pode_criar_referencia !== true ? (
-              <div style={{ padding: "12px 14px", borderRadius: 10, background: "#F59E0B1F", color: "#F59E0B", fontSize: "0.84em", lineHeight: 1.5 }}>{cfg.mensagem || "Neste momento não é possível gerar uma referência."}</div>
-            ) : incerto ? (
-              <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A consultar…" : "Consultar estado"}</button>
-            ) : (
-              <button onClick={gerar} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A gerar a referência…" : "Gerar referência"}</button>
-            )}
-          </>
+          cfg.pode_criar_referencia !== true ? (
+            <div style={{ padding: "12px 14px", borderRadius: 10, background: "#F59E0B1F", color: "#F59E0B", fontSize: "0.84em", lineHeight: 1.5 }}>{cfg.mensagem || "Neste momento não é possível gerar uma referência."}</div>
+          ) : incerto ? (
+            <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A consultar…" : "Consultar estado"}</button>
+          ) : (
+            <button onClick={gerar} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A gerar a referência…" : "Gerar referência"}</button>
+          )
         )}
 
         {pedido && (
@@ -4092,12 +4004,11 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onC
                 <span style={referenciaValida ? { letterSpacing: "0.04em" } : { textDecoration: "line-through", color: "#6A6255" }}>{pedido.referencia_numero != null ? String(pedido.referencia_numero) : "—"}</span>
                 {referenciaValida && pedido.referencia_numero != null && btnCopiar("ref", pedido.referencia_numero)}
               </Linha>
-              <Linha rot="Valor exacto">{pedido.valor != null ? fmtValorKz(pedido.valor, pedido.moeda) : "—"}</Linha>
-              <Linha rot="Expira em">{pedido.expira_em ? fmtDataHoraLuanda(pedido.expira_em) : "—"}</Linha>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 0" }}>
-                <span style={{ color: "#8A8070", fontSize: "0.8em" }}>Estado</span>
-                <span style={{ color: est.cor, fontSize: "0.85em", fontWeight: 800 }}>{emEspera ? "A confirmar com o servidor" : est.txt}</span>
-              </div>
+              {pedido.expira_em && (
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "8px 0 6px", fontSize: "0.72em", color: "#6A6255" }}>
+                  <span>Validade</span><span>{fmtDataHoraLuanda(pedido.expira_em)}</span>
+                </div>
+              )}
             </div>
             {emEspera && (
               <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>
@@ -4105,40 +4016,27 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onC
               </div>
             )}
             {pedido.estado === "pago" && (
-              <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.88em", lineHeight: 1.5, background: "#22C55E22", color: "#22C55E", fontWeight: 700 }}>Pagamento confirmado. A actualizar o teu acesso…</div>
+              <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.88em", lineHeight: 1.5, background: "#22C55E22", color: "#22C55E", fontWeight: 700 }}>Pagamento confirmado.</div>
             )}
             {["expirado", "falhado", "cancelado"].includes(pedido.estado) && (
               <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5, background: "#EF444422", color: "#EF4444" }}>
                 Esta referência já não é válida. Não a uses. Gera uma nova para continuares.
               </div>
             )}
-            {estadoAberto(pedido.estado) && !emEspera && (
-              <ol style={{ margin: "0 0 14px 18px", color: "#A09880", fontSize: "0.84em", lineHeight: 1.7 }}>
-                <li>Copia a entidade e a referência.</li>
-                <li>Paga o valor exacto num canal que aceite pagamentos por referência.</li>
-                <li>Volta aqui: o acesso é activado automaticamente depois da confirmação.</li>
-              </ol>
-            )}
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {(estadoAberto(pedido.estado) || incerto) && <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A consultar…" : "Consultar estado"}</button>}
+              {(emEspera || incerto) && <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A consultar…" : "Consultar estado"}</button>}
               {podeNova && !incerto && cfg.pode_criar_referencia === true && (
                 <button onClick={gerar} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A gerar…" : "Gerar nova referência"}</button>
               )}
             </div>
           </>
         )}
-        {onComoPagar && (
-          <button onClick={onComoPagar} style={{ width: "100%", background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.88em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", marginTop: 14, padding: 8 }}>Como pagar?</button>
-        )}
-        <p style={{ fontSize: "0.78em", color: "#8A8070", textAlign: "center", lineHeight: 1.6, marginTop: 10 }}>
-          Dificuldades? Fala com o suporte: <a href={`mailto:${CONTACTOS.suporte}`} style={{ color: "#F59E0B", textDecoration: "none", fontWeight: 600 }}>{CONTACTOS.suporte}</a>
-        </p>
       </div>
     </div>
   );
 }
 
-function TrialExpiredScreen({ comprovativoEnviado, planoInicial, onComprovativo, dentroDoTeste: dentroDoTesteLocal = false, diasRestantes = 0, onFechar, subscricaoExpirada = false, onTrocarConta, cfg = null, uid = null, onRecarregarConfig, onConfirmado, onComoPagar, renovacao = false }) {
+function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = false, diasRestantes = 0, onFechar, onVoltarDefinicoes, subscricaoExpirada = false, onTrocarConta, cfg = null, uid = null, onRecarregarConfig, onConfirmado, onComoPagar, renovacao = false }) {
   // ── PAGAMENTO VIA GATEWAY (AppyPay / BAI) ──
   // [DEV] Ao tocar num método, iniciar o pagamento no gateway enviando:
   //         merchant_reference = user_id  (liga o pagamento à conta)
@@ -4149,8 +4047,6 @@ function TrialExpiredScreen({ comprovativoEnviado, planoInicial, onComprovativo,
   //   - DEPOIS do período de teste: preço cheio (mensal 1.000 / anual 10.000).
   const [etapa, setEtapa] = useState("escolha"); // escolha | metodo
   const [plano, setPlano] = useState(planoInicial || "anual");
-  const [aEnviar, setAEnviar] = useState(false);
-  const [msgSolicitacao, setMsgSolicitacao] = useState(null); // {tipo, texto}
   const [aTrocarConta, setATrocarConta] = useState(false);
   // Ao abrir, volta a pedir a configuração oficial de pagamentos (método, preços e estado dos pedidos).
   const recarregarCfgRef = useRef(onRecarregarConfig); recarregarCfgRef.current = onRecarregarConfig;
@@ -4168,32 +4064,10 @@ function TrialExpiredScreen({ comprovativoEnviado, planoInicial, onComprovativo,
   const dados = { valor: prAtual ? fmtValorKz(prAtual.valor, prAtual.moeda) : "—", cheio: prAtual && prAtual.normal != null && prAtual.normal > prAtual.valor ? fmtValorKz(prAtual.normal, prAtual.moeda) : null, periodo: p.periodo, nome: p.nome };
   const modo = cd ? cd.modo : null;
   const pagIndisponivel = cd && (modo === "manutencao" || cd.pagamentos_temporariamente_indisponiveis === true);
-  // Método possível só quando o servidor o AUTORIZA explicitamente (campo ausente = não autorizado).
-  const metodoPossivel = cd && !pagIndisponivel && ((modo === "bai_paga" && cd.pagamentos_bai_paga_disponiveis === true) || (modo === "manual" && cd.pagamentos_manuais_disponiveis === true));
+  // O BAI Paga é o único método. Só é possível quando o servidor o AUTORIZA explicitamente (campo ausente = não autorizado).
+  const metodoPossivel = cd && !pagIndisponivel && modo === "bai_paga" && cd.pagamentos_bai_paga_disponiveis === true;
   const etapaEf = etapa === "metodo" && (!metodoPossivel || !prAtual) ? "escolha" : etapa; // sem método fiável não se avança
   const pcPoupa = (pl) => { const pr = precoSrv(pl); return pr && pr.normal && pr.valor < pr.normal ? Math.round((1 - pr.valor / pr.normal) * 100) : null; };
-
-  // ── ECRÃ DEMO — após escolher um método (representa o hand-off ao gateway) ──
-  if (comprovativoEnviado) {
-    return (
-      <div style={S.setup}>
-        <div style={S.setupCard}>
-          <div style={{ marginBottom: 16, textAlign: "center" }}><Sol size={56} /></div>
-          <div style={{ ...S.logo, marginBottom: 12, textAlign: "center" }}>A processar o pagamento</div>
-          <p style={{ color: "#C8C0B0", fontSize: "0.95em", lineHeight: 1.7, textAlign: "center", marginBottom: 20 }}>
-            Estás a ser encaminhado para pagamento seguro. Assim que o pagamento for confirmado, o teu acesso é ativado automaticamente.
-          </p>
-          <div style={{ background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: 14, padding: "14px 16px", fontSize: "0.8em", color: "#8A8070", lineHeight: 1.6, marginBottom: 20, textAlign: "center" }}>
-            Assim que recebermos a confirmação do pagamento, o teu acesso é ativado.
-          </div>
-          <button onClick={() => { onComprovativo(null); setEtapa("escolha"); }}
-            style={{ width: "100%", background: "transparent", border: "none", color: "#8A8070", fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>
-            Voltar
-          </button>
-        </div>
-      </div>
-    );
-  }
 
   // ── PÁGINA 1 — ESCOLHA DO PLANO ──
   if (etapaEf === "escolha") {
@@ -4220,6 +4094,9 @@ function TrialExpiredScreen({ comprovativoEnviado, planoInicial, onComprovativo,
             </>
           ) : renovacao ? (
             <>
+              {onVoltarDefinicoes && (
+                <button onClick={onVoltarDefinicoes} style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginBottom: 16, padding: 0, display: "block" }}>‹ Voltar às Definições</button>
+              )}
               <div style={{ marginBottom: 12 }}><Icone nome="card" size={44} color="#F59E0B" /></div>
               <div style={{ ...S.logo, marginBottom: 8 }}>Renovar a subscrição</div>
               <p style={{ color: "#A09880", fontSize: "0.92em", lineHeight: 1.6, marginBottom: 22 }}>
@@ -4316,103 +4193,8 @@ function TrialExpiredScreen({ comprovativoEnviado, planoInicial, onComprovativo,
     );
   }
 
-  // ── PÁGINA 2 — método definido pelo servidor ──
-  if (modo === "bai_paga") {
-    return <ReferenciaBaiPaga plano={plano} preco={prAtual} cfg={cd} uid={uid} onVoltar={() => setEtapa("escolha")} onConfirmado={onConfirmado} onComoPagar={onComoPagar} />;
-  }
-  // ── PAGAMENTO MANUAL (transferência + comprovativo por WhatsApp) ── só enquanto o servidor autorizar o modo manual.
-  // Cliente transfere, envia o comprovativo por WhatsApp e clica "Já enviei o comprovativo",
-  // o que cria uma SOLICITAÇÃO pendente (não ativa a conta). O admin aprova depois.
-  const WHATSAPP = CONTACTOS.whatsapp;
-  const msgWhats = encodeURIComponent(
-    `Olá! Fiz o pagamento da Klaco (plano ${dados.nome} — ${dados.valor}). Segue o comprovativo.`
-  );
-  const linkWhats = `https://wa.me/${WHATSAPP}?text=${msgWhats}`;
-
-  const jaEnviei = async () => {
-    setAEnviar(true); setMsgSolicitacao(null);
-    const r = await onComprovativo(plano); // o valor e a elegibilidade do trial são os do servidor (o App volta a pedir a configuração)
-    setAEnviar(false);
-    if (r && r.ok) {
-      setMsgSolicitacao({ tipo: "ok", texto: "Solicitação enviada. O teu pagamento será analisado e o acesso ativado após confirmação." });
-    } else if (r && /pendente|já existe/i.test(r.erro || "")) {
-      setMsgSolicitacao({ tipo: "ok", texto: "Já tens uma solicitação pendente. Vamos analisá-la em breve." });
-    } else {
-      setMsgSolicitacao({ tipo: "erro", texto: (r && r.erro) || "Não foi possível enviar. Tenta de novo." });
-    }
-  };
-
-  return (
-    <div style={S.setup}>
-      <div style={S.setupCard}>
-        <button onClick={() => setEtapa("escolha")}
-          style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginBottom: 16, padding: 0 }}>
-          ‹ Mudar de plano
-        </button>
-
-        <div style={{ ...S.logo, marginBottom: 4, fontSize: "1.1em" }}>Plano {dados.nome}</div>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18, paddingBottom: 14, borderBottom: "1px solid #1A1A1A" }}>
-          <span style={{ color: "#A09880", fontSize: "0.88em" }}>Valor a pagar</span>
-          <span style={{ color: "#F59E0B", fontSize: "1.2em", fontWeight: 800 }}>
-            {dados.cheio && dados.cheio !== dados.valor && (
-              <span style={{ textDecoration: "line-through", color: "#9F9582", fontSize: "0.75em", marginRight: 6 }}>{dados.cheio}</span>
-            )}
-            {dados.valor} <span style={{ fontSize: "0.6em", color: "#8A8070", fontWeight: 600 }}>{dados.periodo}</span>
-          </span>
-        </div>
-
-        <div style={{ fontSize: "0.78em", fontWeight: 700, letterSpacing: "0.08em", color: "#8A8070", marginBottom: 12 }}>
-          1. TRANSFERE PARA ESTE IBAN
-        </div>
-        <div style={{ background: "#0D0D0D", border: "1px solid #1E1E1E", borderRadius: 14, padding: "16px", marginBottom: 18 }}>
-          <div style={{ fontSize: "0.72em", color: "#8A8070", marginBottom: 3 }}>Empresa</div>
-          <div style={{ fontSize: "0.92em", color: "#E8E0D0", fontWeight: 600, marginBottom: 14 }}>JEZ CONSULTORIA SU LDA</div>
-          <div style={{ fontSize: "0.72em", color: "#8A8070", marginBottom: 3 }}>IBAN</div>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-            <span style={{ fontSize: "0.92em", color: "#E8E0D0", fontWeight: 600, wordBreak: "break-all" }}>AO06 0040 0000 4299 0859 1013 3</span>
-            <button onClick={() => { try { navigator.clipboard.writeText("004000004299085910133"); } catch (e) {} }}
-              style={{ flexShrink: 0, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 8, padding: "4px 10px", color: "#F59E0B", fontSize: "0.72em", cursor: "pointer", fontFamily: "inherit", fontWeight: 700 }}>
-              Copiar
-            </button>
-          </div>
-        </div>
-
-        <div style={{ fontSize: "0.78em", fontWeight: 700, letterSpacing: "0.08em", color: "#8A8070", marginBottom: 12 }}>
-          2. ENVIA O COMPROVATIVO
-        </div>
-        <a href={linkWhats} target="_blank" rel="noopener noreferrer"
-          style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 10, background: "#22C55E", borderRadius: 14, padding: "16px", textDecoration: "none", marginBottom: 16 }}>
-          <Icone nome="chat" size={22} color="#052E16" />
-          <span style={{ color: "#052E16", fontWeight: 800, fontSize: "0.98em" }}>Enviar comprovativo por WhatsApp</span>
-        </a>
-        <p style={{ fontSize: "0.78em", color: "#8A8070", textAlign: "center", lineHeight: 1.6, margin: "-4px 0 16px" }}>
-          Ou envia o comprovativo por e-mail:{" "}
-          <a href={`mailto:${CONTACTOS.invoice}`} style={{ color: "#F59E0B", textDecoration: "none", fontWeight: 600 }}>{CONTACTOS.invoice}</a>
-        </p>
-
-        <div style={{ fontSize: "0.78em", fontWeight: 700, letterSpacing: "0.08em", color: "#8A8070", marginBottom: 12 }}>
-          3. CONFIRMA
-        </div>
-        {msgSolicitacao && (
-          <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5,
-            background: msgSolicitacao.tipo === "ok" ? "#22C55E22" : "#EF444422", color: msgSolicitacao.tipo === "ok" ? "#22C55E" : "#EF4444" }}>
-            {msgSolicitacao.texto}
-          </div>
-        )}
-        {cd && cd.pode_criar_pagamento_manual !== true && !(msgSolicitacao && msgSolicitacao.tipo === "ok") && (
-          <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>
-            {cd.tem_pagamento_manual_pendente ? "Já tens um pagamento manual por analisar. Aguarda a confirmação." : (cd.mensagem || "Neste momento não é possível enviar um novo pagamento manual.")}
-          </div>
-        )}
-        {!(msgSolicitacao && msgSolicitacao.tipo === "ok") && !(cd && cd.pode_criar_pagamento_manual !== true) && (
-          <button onClick={jaEnviei} disabled={aEnviar}
-            style={{ ...S.btn, opacity: aEnviar ? 0.6 : 1 }}>
-            {aEnviar ? "A enviar…" : "Já enviei o comprovativo"}
-          </button>
-        )}
-      </div>
-    </div>
-  );
+  // ── PÁGINA 2 — pagamento por referência (único método) ──
+  return <ReferenciaBaiPaga plano={plano} preco={prAtual} cfg={cd} uid={uid} onVoltar={() => setEtapa("escolha")} onConfirmado={onConfirmado} onAtualizarCfg={onRecarregarConfig} />;
 }
 
 // ── BOTTOM NAV ────────────────────────────────────────────────────────────────
@@ -5374,7 +5156,6 @@ const INIT = {
   ultimaAvaliacao: null,      // { estrelas, texto, data } da última avaliação enviada
   convitePartilhaInstagramVisto: false, // já viu o convite p/ partilhar no Instagram (4-5 estrelas)?
   ultimoPedidoAvaliacao: null, // data do último pedido (para espaçar depois do trial)
-  comprovativoEnviado: false, // pagamento: já abriu o WhatsApp para enviar o comprovativo?
   etiquetasCustom: {}, // descrições personalizadas por categoria: { necessidades: ["..."], ... }
   planoEscolhido: "anual",    // plano que escolheu no ecrã de pagamento
   rendimentoVariavel: false,  // true se o salário muda de mês para mês
@@ -5424,10 +5205,33 @@ const PALAVRAS_ACENTO = { codigo: "código", codigos: "códigos", descricao: "de
   periodo: "período", periodos: "períodos", mes: "mês", disponivel: "disponível", disponiveis: "disponíveis", ultimo: "último", ultima: "última", configuracao: "configuração",
   paginacao: "paginação", motivo: "motivo", analise: "análise", frequencia: "frequência", subscricao: "subscrição", ativo: "activo", ativa: "activa", entrada: "entrada" };
 const rotuloChave = (k) => ROTULOS_CHAVE[k] || String(k).split("_").map(w => PALAVRAS_ACENTO[w] || w).join(" ").replace(/^./, c => c.toUpperCase());
+// Tradução (só apresentação) dos estados técnicos devolvidos pelo servidor; os valores internos não mudam.
+const TRAD_VALOR = { pendente: "Pendente", aprovado: "Aprovado", rejeitado: "Rejeitado", pago: "Pago", expirado: "Expirado", falhado: "Falhou", cancelado: "Cancelado",
+  em_validacao: "Em validação", disponivel: "Disponível", utilizada: "Utilizada", anulada: "Anulada", bai_paga: "BAI Paga", manual: "Manual",
+  historico_nao_classificado: "Histórico anterior à integração", mensal: "Mensal", anual: "Anual" };
+const trad = (v) => (typeof v === "string" && TRAD_VALOR[v]) || v;
+const TRAD_ESTADO_REGISTADO = { trial: "Teste", ativo: "Activo", expirado: "Expirado" };
+// Chaves técnicas (identificadores e propriedades internas) que não se apresentam directamente.
+const CHAVE_TECNICA = /^(id|uuid|ok|sucesso|condicao_disponivel|paginacao|versao|metadata|raw|merchant_transaction_id)$|(_id|_uuid)$/;
+// Procura um valor simples no objecto ou num sub-objecto directo (sem inventar campos).
+const buscar = (d, k) => {
+  if (!d || typeof d !== "object") return undefined;
+  if (d[k] !== undefined && d[k] !== null && typeof d[k] !== "object") return d[k];
+  for (const v of Object.values(d)) { if (v && typeof v === "object" && !Array.isArray(v) && v[k] !== undefined && v[k] !== null && typeof v[k] !== "object") return v[k]; }
+  return undefined;
+};
+const buscarLista = (d, nomes) => {
+  if (!d || typeof d !== "object") return [];
+  for (const n of nomes) { if (Array.isArray(d[n])) return d[n]; }
+  for (const v of Object.values(d)) { if (v && typeof v === "object" && !Array.isArray(v)) for (const n of nomes) { if (Array.isArray(v[n])) return v[n]; } }
+  return [];
+};
 function valorGenerico(k, v) {
   if (v === null || v === undefined || v === "") return "—";
   if (typeof v === "boolean") return v ? "Sim" : "Não";
   if (k === "condicao" && ROTULO_CONDICAO[v]) return ROTULO_CONDICAO[v];
+  if (k === "estado_registado" && TRAD_ESTADO_REGISTADO[v]) return TRAD_ESTADO_REGISTADO[v];
+  if (/^(estado|origem|plano)$/.test(k) && TRAD_VALOR[v]) return TRAD_VALOR[v];
   if (typeof v === "number") return /valor|montante|bruto/i.test(k) ? fmtValorKz(v) : String(v);
   if (typeof v === "string") {
     if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return fmtDataHoraLuanda(v);
@@ -5437,9 +5241,16 @@ function valorGenerico(k, v) {
   return null; // objecto/lista: tratado por quem chama
 }
 // Mostra qualquer objecto devolvido pelo servidor como linhas «rótulo: valor» (sem inventar campos).
+// Indicadores do programa de convites: primeiro os essenciais (convites, convidados que pagaram, meses por estado),
+// depois os restantes. Usa só as chaves que o servidor devolve; nada é calculado nem inventado.
+const PRIORIDADE_INDICADORES = [/convites|codigos/, /convidados.*pag|pagaram/, /valida/, /disponiv/, /utiliz/, /anulad/];
+function ordenarIndicadores(obj) {
+  const peso = (k) => { const i = PRIORIDADE_INDICADORES.findIndex(r => r.test(k)); return i < 0 ? 99 : i; };
+  return Object.fromEntries(Object.entries(obj).sort((a, b) => peso(a[0]) - peso(b[0])));
+}
 function ListaCampos({ obj, profundidade = 0, omitir = [] }) {
   if (!obj || typeof obj !== "object") return null;
-  const entradas = Object.entries(obj).filter(([k]) => !omitir.includes(k));
+  const entradas = Object.entries(obj).filter(([k]) => !omitir.includes(k) && !CHAVE_TECNICA.test(k));
   return (
     <div>
       {entradas.map(([k, v]) => {
@@ -5497,11 +5308,6 @@ function AdminScreen({ onBack, onGuia }) {
   const seqConv = useRef(0);
   const [resolver, setResolver] = useState(null);   // { ocorrencia, motivo, aEnviar }
 
-  // ── Pagamentos manuais antigos: só enquanto o servidor autorizar o modo manual ──
-  const [modoManual, setModoManual] = useState(false);
-  const [pendentes, setPendentes] = useState([]);
-  const [aProcessarPag, setAProcessarPag] = useState(null);
-
   const paginaDe = (d, itens, offset) => {
     const pg = d && d.paginacao && typeof d.paginacao === "object" ? d.paginacao : null;
     if (pg && typeof pg.tem_mais === "boolean") return pg.tem_mais;
@@ -5543,7 +5349,7 @@ function AdminScreen({ onBack, onGuia }) {
     if (!vivo.current || n !== seqPag.current) return;
     if (r.erro) { setPags(prev => ({ ...prev, estado: "erro", erro: r.erro })); return; }
     const itens = primeiraLista(r.dados, ["pagamentos", "itens", "resultados"]);
-    setPags(prev => ({ estado: "ok", erro: null, itens: offset === 0 ? itens : [...prev.itens, ...itens], mais: paginaDe(r.dados, itens, offset) }));
+    setPags(prev => ({ estado: "ok", erro: null, dados: r.dados, itens: offset === 0 ? itens : [...prev.itens, ...itens], mais: paginaDe(r.dados, itens, offset) }));
   };
   useEffect(() => { if (aba === "pagamentos") carregarPagRef.current(0); }, [aba, pagFiltro]);
 
@@ -5561,43 +5367,6 @@ function AdminScreen({ onBack, onGuia }) {
   const carregarConvRef = useRef(null); carregarConvRef.current = carregarConvites;
   useEffect(() => { carregarUtilRef.current(0); }, [pesquisaAplicada, condicao]);
   useEffect(() => { if (aba === "convites") carregarConvRef.current(0); }, [aba, convEstado]);
-
-  // Pagamentos manuais antigos: só se o servidor disser que o modo é «manual». Em bai_paga/manutenção não se mostram.
-  useEffect(() => {
-    let activo = true;
-    (async () => {
-      const c = await pagConfigurar();
-      if (!activo || !vivo.current || c.estado !== "ok" || c.dados.modo !== "manual") return;
-      setModoManual(true);
-      const pend = await listarPagamentosPendentes();
-      // Só pedidos manuais: um pagamento BAI Paga nunca se aprova nem rejeita daqui (a confirmação é do servidor).
-      if (activo && vivo.current) setPendentes((pend || []).filter(x => x && x.origem !== "bai_paga" && !x.referencia_numero && !x.merchant_transaction_id));
-    })();
-    return () => { activo = false; };
-  }, []);
-  const aprovar = async (pag) => {
-    if (aProcessarPag) return;
-    setAProcessarPag(pag.id); setMsg(null);
-    try {
-      const r = await aprovarSolicitacao(pag.id);
-      if (!vivo.current) return;
-      if (r && r.ok) { setMsg({ tipo: "ok", texto: "Pagamento aprovado e acesso ativado." }); setPendentes(prev => prev.filter(p => p.id !== pag.id)); carregarUtilizadores(0); }
-      else setMsg({ tipo: "erro", texto: (r && r.erro) || "Não foi possível concluir a operação. Tenta novamente." });
-    } catch (e) { if (vivo.current) setMsg({ tipo: "erro", texto: "Não foi possível concluir a operação. Tenta novamente." }); }
-    finally { if (vivo.current) setAProcessarPag(null); }
-  };
-  const rejeitar = async (pag) => {
-    if (aProcessarPag) return;
-    if (!window.confirm("Tem certeza que deseja rejeitar esta solicitação?")) return;
-    setAProcessarPag(pag.id); setMsg(null);
-    try {
-      const r = await rejeitarSolicitacao(pag.id);
-      if (!vivo.current) return;
-      if (r && r.ok) { setMsg({ tipo: "ok", texto: "Solicitação rejeitada." }); setPendentes(prev => prev.filter(p => p.id !== pag.id)); }
-      else setMsg({ tipo: "erro", texto: (r && r.erro) || "Não foi possível concluir a operação. Tenta novamente." });
-    } catch (e) { if (vivo.current) setMsg({ tipo: "erro", texto: "Não foi possível concluir a operação. Tenta novamente." }); }
-    finally { if (vivo.current) setAProcessarPag(null); }
-  };
 
   const confirmarResolucao = async () => {
     if (!resolver || resolver.aEnviar) return;
@@ -5636,22 +5405,77 @@ function AdminScreen({ onBack, onGuia }) {
           <div style={{ width: 60 }} />
         </div>
         <div style={{ padding: "0 16px 40px" }}>
-          <div style={{ ...cartao, padding: 18, marginBottom: 14 }}>
-            <div style={{ fontSize: "1.1em", fontWeight: 800, color: "#E8E0D0", marginBottom: 4 }}>{u.nome || "(sem nome)"}</div>
-            <div style={{ fontSize: "0.85em", color: "#8A8070", marginBottom: 8 }}>{u.email || u.telefone || "—"}</div>
-            {u.condicao && <Selo cor={COR_CONDICAO[u.condicao] || "#A09880"}>{ROTULO_CONDICAO[u.condicao] || u.condicao}</Selo>}
-            <div style={{ fontSize: "0.7em", color: "#6A6255", marginTop: 8, wordBreak: "break-all" }}>ID: {u.id}</div>
-          </div>
-          {detalhe.estado === "a_carregar" && <div style={{ color: "#8A8070", padding: 16 }}>A carregar a condição oficial…</div>}
-          {detalhe.estado === "erro" && caixaErro(detalhe.erro, () => abrirUtilizador(u))}
-          {detalhe.estado === "ok" && <div style={{ ...cartao }}><ListaCampos obj={detalhe.dados} omitir={["ok", "sucesso"]} /></div>}
+          {(() => {
+            const d = detalhe.estado === "ok" ? detalhe.dados : null;
+            const cond = (d && buscar(d, "condicao")) || u.condicao;
+            const plano = (d && buscar(d, "plano")) || u.plano;
+            const ate = (d && buscar(d, "acesso_ate")) || u.acesso_ate;
+            const pendente = u.tem_pagamento_pendente === true || (d && buscar(d, "tem_pagamento_pendente") === true);
+            const contacto = [u.email || (d && buscar(d, "email")), u.telefone || (d && buscar(d, "telefone"))].filter(Boolean).join(" · ");
+            const pagsD = d ? buscarLista(d, ["pagamentos"]) : [];
+            const recD = d ? buscarLista(d, ["recompensas"]) : [];
+            const nAprov = d ? buscar(d, "total_pagamentos_aprovados") : undefined;
+            const nPend = d ? buscar(d, "total_pagamentos_pendentes") : undefined;
+            const dataDe = (o) => { const e = Object.entries(o || {}).find(([k, v]) => /^(confirmado_em|criado_em)$/.test(k) && typeof v === "string") || Object.entries(o || {}).find(([k, v]) => /_em$/.test(k) && typeof v === "string"); return e ? fmtDataLuandaCurta(e[1]) : null; };
+            const titulo = (t) => <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", margin: "14px 0 8px" }}>{t}</div>;
+            return (
+              <>
+                <div style={{ ...cartao, padding: 18, marginBottom: 14 }}>
+                  <div style={{ fontSize: "1.1em", fontWeight: 800, color: "#E8E0D0", marginBottom: 4 }}>{u.nome || (d && buscar(d, "nome")) || "(sem nome)"}</div>
+                  <div style={{ fontSize: "0.85em", color: "#8A8070", marginBottom: 8, wordBreak: "break-all" }}>{contacto || "—"}</div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {cond && <Selo cor={COR_CONDICAO[cond] || "#A09880"}>{ROTULO_CONDICAO[cond] || cond}</Selo>}
+                    {pendente && <Selo cor="#F59E0B">Pagamento pendente</Selo>}
+                  </div>
+                  {(plano || ate) && (
+                    <div style={{ fontSize: "0.82em", color: "#A09880", marginTop: 10 }}>
+                      {plano && <>Plano {trad(plano)}</>}{plano && ate && " · "}{ate && <>acesso até {fmtDataLuandaCurta(ate)}</>}
+                    </div>
+                  )}
+                </div>
+                {detalhe.estado === "a_carregar" && <div style={{ color: "#8A8070", padding: 16 }}>A carregar a condição oficial…</div>}
+                {detalhe.estado === "erro" && caixaErro(detalhe.erro, () => abrirUtilizador(u))}
+                {d && (nAprov !== undefined || nPend !== undefined || pagsD.length > 0) && (
+                  <>
+                    {titulo("PAGAMENTOS")}
+                    {(nAprov !== undefined || nPend !== undefined) && (
+                      <div style={{ fontSize: "0.8em", color: "#A09880", marginBottom: 8 }}>
+                        {nAprov !== undefined && <>Aprovados: <b style={{ color: "#E8E0D0" }}>{String(nAprov)}</b></>}{nAprov !== undefined && nPend !== undefined && " · "}
+                        {nPend !== undefined && <>Pendentes: <b style={{ color: "#F59E0B" }}>{String(nPend)}</b></>}
+                      </div>
+                    )}
+                    {pagsD.slice(0, 5).map((pg, n) => (
+                      <div key={n} style={{ ...cartao, padding: "10px 14px" }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                          <div style={{ color: "#E8E0D0", fontWeight: 700, fontSize: "0.88em" }}>{pg.valor != null ? fmtValorKz(pg.valor, pg.moeda) : "—"}{pg.plano ? ` · ${trad(pg.plano)}` : ""}</div>
+                          <Selo cor={COR_ESTADO_PAG[pg.estado] || "#A09880"}>{trad(pg.estado) || "—"}</Selo>
+                        </div>
+                        <div style={{ fontSize: "0.74em", color: "#8A8070", marginTop: 4 }}>{[pg.origem ? trad(pg.origem) : null, dataDe(pg)].filter(Boolean).join(" · ") || "—"}</div>
+                      </div>
+                    ))}
+                  </>
+                )}
+                {d && recD.length > 0 && (
+                  <>
+                    {titulo("CONVITES E RECOMPENSAS")}
+                    {recD.slice(0, 5).map((r, n) => (
+                      <div key={n} style={{ ...cartao, padding: "10px 14px", display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
+                        <Selo cor="#A09880">{trad(r.estado) || "—"}</Selo>
+                        <span style={{ fontSize: "0.74em", color: "#8A8070" }}>{dataDe(r) || ""}</span>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </>
+            );
+          })()}
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "10px 0" }}>
             <button onClick={() => { setPagFiltro({ estado: "todos", origem: "todos", utilizador: { id: u.id, nome: u.nome || u.email || u.id } }); setSelecionado(null); setAba("pagamentos"); }}
               style={{ flex: 1, background: "transparent", border: "1px solid #F59E0B80", borderRadius: 12, padding: 12, color: "#F59E0B", fontWeight: 700, fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>Ver pagamentos</button>
             <button onClick={reclassificar} disabled={classificacao && classificacao.estado === "a_carregar"}
-              style={{ flex: 1, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 12, padding: 12, color: "#A09880", fontWeight: 700, fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>Classificar o acesso</button>
+              style={{ flex: 1, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 12, padding: 12, color: "#A09880", fontWeight: 700, fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>Consultar condição de acesso</button>
           </div>
-          {classificacao && classificacao.estado === "a_carregar" && <div style={{ color: "#8A8070", padding: 8 }}>A classificar…</div>}
+          {classificacao && classificacao.estado === "a_carregar" && <div style={{ color: "#8A8070", padding: 8 }}>A consultar…</div>}
           {classificacao && classificacao.estado === "erro" && caixaErro(classificacao.erro)}
           {classificacao && classificacao.estado === "ok" && <div style={cartao}><ListaCampos obj={classificacao.dados} omitir={["ok", "sucesso"]} /></div>}
           <div style={{ fontSize: "0.78em", color: "#8A8070", lineHeight: 1.6, marginTop: 8 }}>
@@ -5662,6 +5486,17 @@ function AdminScreen({ onBack, onGuia }) {
     );
   }
 
+  // Totais de pagamentos por estado: só os indicadores que o backend devolve (nada é contado no dispositivo).
+  const totaisPag = (() => {
+    const d = pags.dados; if (!d) return null;
+    const out = [];
+    const obj = ["totais", "resumo_estados", "totais_por_estado", "resumo"].map(k => d[k]).find(v => v && typeof v === "object" && !Array.isArray(v)) || d;
+    for (const [k, v] of Object.entries(obj)) {
+      const m = /^total_?(pendentes?|aprovados?|rejeitados?)$|^(pendentes?|aprovados?|rejeitados?)$/.exec(k);
+      if (m && (typeof v === "number" || (typeof v === "string" && v !== "" && !isNaN(Number(v))))) { const nome = (m[1] || m[2]).replace(/s$/, ""); out.push([nome.charAt(0).toUpperCase() + nome.slice(1) + "s", v]); }
+    }
+    return out.length ? out : null;
+  })();
   const resumo = lista.resumo;
   const contagem = (c) => {
     const rc = resumo && resumo.resumo_condicoes;
@@ -5671,6 +5506,7 @@ function AdminScreen({ onBack, onGuia }) {
   };
   return (
     <div style={S.screen}>
+      <style>{`.klaco-hscroll{scrollbar-width:none;-ms-overflow-style:none}.klaco-hscroll::-webkit-scrollbar{display:none}`}</style>
       <div style={S.topBar}>
         <button onClick={onBack} style={S.backBtn}>← Voltar</button>
         <div style={{ fontWeight: 800, color: "#E8E0D0" }}>Administração</div>
@@ -5682,28 +5518,6 @@ function AdminScreen({ onBack, onGuia }) {
         )}
         {onGuia && <button onClick={onGuia} style={{ background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.84em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", padding: "0 0 10px" }}>Como funciona este painel?</button>}
 
-        {/* Pagamentos manuais antigos (só enquanto o servidor autorizar o modo manual) */}
-        {modoManual && pendentes.length > 0 && (
-          <div style={{ marginBottom: 20 }}>
-            <div style={{ fontSize: "0.78em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 10 }}>PAGAMENTOS MANUAIS PENDENTES ({pendentes.length})</div>
-            {pendentes.map(pag => (
-              <div key={pag.id} style={{ ...cartao, border: "1px solid #F59E0B44" }}>
-                <div style={{ fontSize: "0.95em", color: "#E8E0D0", fontWeight: 800 }}>{pag.nome || pag.perfil_nome || "(sem nome)"}</div>
-                <div style={{ fontSize: "0.82em", color: "#A09880", marginTop: 8, lineHeight: 1.8 }}>
-                  {pag.email && <>E-mail: <b style={{ color: "#E8E0D0" }}>{pag.email}</b><br/></>}
-                  Plano: <b style={{ color: "#E8E0D0", textTransform: "capitalize" }}>{pag.plano}</b><br/>
-                  Valor: <b style={{ color: "#E8E0D0" }}>{fmtValorKz(pag.valor)}</b><br/>
-                  Solicitado em: <b style={{ color: "#E8E0D0" }}>{fmtDataLuandaCurta(pag.criado_em)}</b>
-                </div>
-                <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-                  <button onClick={() => aprovar(pag)} disabled={aProcessarPag === pag.id} style={{ flex: 1, background: "#22C55E", border: "none", borderRadius: 10, padding: 11, color: "#052E16", fontWeight: 800, fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit", opacity: aProcessarPag === pag.id ? 0.6 : 1 }}>{aProcessarPag === pag.id ? "…" : "Aprovar"}</button>
-                  <button onClick={() => rejeitar(pag)} disabled={aProcessarPag === pag.id} style={{ flex: 1, background: "transparent", border: "1px solid #EF444466", borderRadius: 10, padding: 11, color: "#EF4444", fontWeight: 700, fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>Rejeitar</button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
         <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
           {[["utilizadores", "Utilizadores"], ["pagamentos", "Pagamentos"], ["convites", "Convites"]].map(([id, rot]) => (
             <button key={id} onClick={() => setAba(id)} style={{ flex: 1, padding: "10px 6px", borderRadius: 12, background: aba === id ? "#F59E0B" : "transparent", border: `1px solid ${aba === id ? "#F59E0B" : "#2A2A2A"}`, color: aba === id ? "#080808" : "#A09880", fontSize: "0.84em", fontWeight: 800, cursor: "pointer", fontFamily: "inherit" }}>{rot}</button>
@@ -5714,7 +5528,7 @@ function AdminScreen({ onBack, onGuia }) {
         {aba === "utilizadores" && (
           <>
             <input type="text" value={pesquisa} onChange={e => setPesquisa(e.target.value)} placeholder="Pesquisar por nome, e-mail ou telefone" style={{ ...S.input, marginBottom: 12 }} />
-            <div style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto", paddingBottom: 4 }}>
+            <div style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
               {CONDICOES_FILTRO.map(c => { const n = c === "todos" ? null : contagem(c); return <Chip key={c} ativo={condicao === c} onClick={() => setCondicao(c)}>{ROTULO_CONDICAO[c] || c}{n !== null ? ` (${n})` : ""}</Chip>; })}
             </div>
             {resumo && lista.estado === "ok" && (
@@ -5739,12 +5553,11 @@ function AdminScreen({ onBack, onGuia }) {
                     {u.tem_pagamento_pendente === true && <Selo cor="#F59E0B">Pagamento pendente</Selo>}
                   </div>
                 </div>
-                <div style={{ fontSize: "0.74em", color: "#8A8070", marginTop: 8, lineHeight: 1.6 }}>
-                  {u.plano && <>Plano: {u.plano} · </>}
-                  {u.trial_inicio && <>Teste desde {fmtDataLuandaCurta(u.trial_inicio)} · </>}
-                  Acesso até: {u.acesso_ate ? fmtDataLuandaCurta(u.acesso_ate) : "—"}
-                  {u.ultimo_pagamento_confirmado_em && <> · Último pagamento confirmado: {fmtDataLuandaCurta(u.ultimo_pagamento_confirmado_em)}</>}
-                </div>
+                {(u.plano || u.acesso_ate) && (
+                  <div style={{ fontSize: "0.74em", color: "#8A8070", marginTop: 8, lineHeight: 1.6 }}>
+                    {u.plano && <>Plano {trad(u.plano)}</>}{u.plano && u.acesso_ate && " · "}{u.acesso_ate && <>até {fmtDataLuandaCurta(u.acesso_ate)}</>}
+                  </div>
+                )}
               </button>
             ))}
             {maisBtn(lista.estado === "ok" && lista.mais, carregarUtilizadores, lista.itens.length)}
@@ -5761,32 +5574,36 @@ function AdminScreen({ onBack, onGuia }) {
               </div>
             )}
             <div style={{ fontSize: "0.68em", fontWeight: 700, letterSpacing: "0.1em", color: "#9F9582", marginBottom: 6 }}>ESTADO</div>
-            <div style={{ display: "flex", gap: 6, marginBottom: 10, overflowX: "auto", paddingBottom: 4 }}>
-              {["todos", "pendente", "aprovado", "rejeitado"].map(e => <Chip key={e} ativo={pagFiltro.estado === e} onClick={() => setPagFiltro(f => ({ ...f, estado: e }))}>{e.charAt(0).toUpperCase() + e.slice(1)}</Chip>)}
+            <div style={{ display: "flex", gap: 6, marginBottom: 10, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
+              {["todos", "pendente", "aprovado", "rejeitado"].map(e => <Chip key={e} ativo={pagFiltro.estado === e} onClick={() => setPagFiltro(f => ({ ...f, estado: e }))}>{e === "todos" ? "Todos" : trad(e)}</Chip>)}
             </div>
             <div style={{ fontSize: "0.68em", fontWeight: 700, letterSpacing: "0.1em", color: "#9F9582", marginBottom: 6 }}>ORIGEM</div>
-            <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 4 }}>
-              {[["todos", "Todas"], ["manual", "Manual"], ["bai_paga", "BAI Paga"], ["historico_nao_classificado", "Histórico sem origem"]].map(([id, rot]) => <Chip key={id} ativo={pagFiltro.origem === id} onClick={() => setPagFiltro(f => ({ ...f, origem: id }))}>{rot}</Chip>)}
+            <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
+              {[["todos", "Todas"], ["manual", "Manual"], ["bai_paga", "BAI Paga"], ["historico_nao_classificado", "Histórico anterior à integração"]].map(([id, rot]) => <Chip key={id} ativo={pagFiltro.origem === id} onClick={() => setPagFiltro(f => ({ ...f, origem: id }))}>{rot}</Chip>)}
             </div>
             {pags.estado === "erro" && caixaErro(pags.erro, () => carregarPagamentos(0))}
             {pags.estado === "a_carregar" && pags.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>A carregar pagamentos…</div>}
             {pags.estado === "ok" && pags.itens.length === 0 && <div style={{ textAlign: "center", color: "#8A8070", padding: 40 }}>Nenhum pagamento encontrado.</div>}
+            {totaisPag && (
+              <div style={{ fontSize: "0.78em", color: "#8A8070", marginBottom: 12, lineHeight: 1.6 }}>
+                {totaisPag.map(([rot, v], n) => <span key={rot}>{n > 0 && " · "}{rot}: <b style={{ color: "#E8E0D0" }}>{String(v)}</b></span>)}
+              </div>
+            )}
             {pags.itens.map((p, n) => {
               const cliente = p.cliente && typeof p.cliente === "object" ? (p.cliente.nome || p.cliente.email) : (p.cliente || p.nome || p.email);
-              const origem = p.origem === "bai_paga" ? "BAI Paga" : p.origem === "manual" ? "Manual" : (p.origem === "historico_nao_classificado" || !p.origem) ? "Histórico sem origem" : p.origem;
+              const origem = p.origem ? trad(p.origem) : trad("historico_nao_classificado");
+              const est = p.estado || p.status;
+              const bai = p.origem === "bai_paga";
               return (
                 <div key={p.id || p.pagamento_id || n} style={cartao}>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center", marginBottom: 6 }}>
-                    <div style={{ color: "#E8E0D0", fontWeight: 800, fontSize: "0.92em" }}>{p.valor != null ? fmtValorKz(p.valor, p.moeda) : "—"}{p.plano ? ` · ${p.plano}` : ""}</div>
-                    <Selo cor={COR_ESTADO_PAG[p.estado || p.status] || "#A09880"}>{p.estado || p.status || "—"}</Selo>
+                    <div style={{ color: "#E8E0D0", fontWeight: 800, fontSize: "0.92em" }}>{p.valor != null ? fmtValorKz(p.valor, p.moeda) : "—"}{p.plano ? ` · ${trad(p.plano)}` : ""}</div>
+                    <Selo cor={COR_ESTADO_PAG[est] || "#A09880"}>{trad(est) || "—"}</Selo>
                   </div>
                   <div style={{ fontSize: "0.78em", color: "#A09880", lineHeight: 1.7 }}>
-                    {cliente && <>Cliente: <b style={{ color: "#E8E0D0" }}>{cliente}</b><br/></>}
-                    Origem: {origem}<br/>
-                    {p.entidade != null && <>Entidade: {String(p.entidade)} · </>}{p.referencia_numero != null && <>Referência: <b style={{ color: "#E8E0D0" }}>{String(p.referencia_numero)}</b><br/></>}
-                    Criado: {p.criado_em ? fmtDataHoraLuanda(p.criado_em) : "—"}
-                    {p.confirmado_em && <> · Confirmado: {fmtDataHoraLuanda(p.confirmado_em)}</>}
-                    {p.expira_em && <> · Expira: {fmtDataHoraLuanda(p.expira_em)}</>}
+                    {cliente && <b style={{ color: "#E8E0D0" }}>{cliente}</b>}{cliente && " · "}{origem}<br/>
+                    {bai && (p.entidade != null || p.referencia_numero != null) && <>{p.entidade != null && <>Entidade {String(p.entidade)}</>}{p.entidade != null && p.referencia_numero != null && " · "}{p.referencia_numero != null && <>Ref. {String(p.referencia_numero)}</>}<br/></>}
+                    {p.confirmado_em ? <>Confirmado: {fmtDataHoraLuanda(p.confirmado_em)}</> : <>Criado: {p.criado_em ? fmtDataHoraLuanda(p.criado_em) : "—"}{est === "pendente" && p.expira_em && <> · Expira: {fmtDataHoraLuanda(p.expira_em)}</>}</>}
                   </div>
                 </div>
               );
@@ -5798,7 +5615,7 @@ function AdminScreen({ onBack, onGuia }) {
         {/* ── Convites ── */}
         {aba === "convites" && (
           <>
-            <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 4 }}>
+            <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto", paddingBottom: 4 }} className="klaco-hscroll">
               {[["todos", "Todas"], ["em_validacao", "Em validação"], ["disponivel", "Disponíveis"], ["utilizada", "Utilizadas"], ["anulada", "Anuladas"]].map(([id, rot]) => <Chip key={id} ativo={convEstado === id} onClick={() => setConvEstado(id)}>{rot}</Chip>)}
             </div>
             {conv.estado === "erro" && caixaErro(conv.erro, () => carregarConvites(0))}
@@ -5806,20 +5623,17 @@ function AdminScreen({ onBack, onGuia }) {
             {conv.dados && (
               <>
                 {conv.dados.configuracao && typeof conv.dados.configuracao === "object" && (
-                  <div style={cartao}><div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>CONFIGURAÇÃO</div><ListaCampos obj={conv.dados.configuracao} /></div>
+                  <div style={cartao}><div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>PROGRAMA</div><ListaCampos obj={conv.dados.configuracao} /></div>
                 )}
                 {conv.dados.indicadores && typeof conv.dados.indicadores === "object" && (
                   <div style={cartao}>
                     <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>INDICADORES</div>
-                    <ListaCampos obj={conv.dados.indicadores} />
+                    <ListaCampos obj={ordenarIndicadores(conv.dados.indicadores)} />
                     <div style={{ fontSize: "0.72em", color: "#8A8070", lineHeight: 1.5, marginTop: 8 }}>O valor bruto dos pagamentos associados não é lucro líquido.</div>
                   </div>
                 )}
-                {conv.dados.resumo_falhas && typeof conv.dados.resumo_falhas === "object" && (
-                  <div style={cartao}><div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", marginBottom: 4 }}>RESUMO DE FALHAS</div><ListaCampos obj={conv.dados.resumo_falhas} /></div>
-                )}
-                <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", margin: "14px 0 8px" }}>FALHAS POR RESOLVER{conv.dados.limite_falhas_apresentadas != null ? ` (até ${conv.dados.limite_falhas_apresentadas})` : ""}</div>
-                {primeiraLista(conv.dados, ["falhas_por_resolver"]).length === 0 && <div style={{ fontSize: "0.84em", color: "#8A8070", marginBottom: 8 }}>Sem falhas por resolver.</div>}
+                <div style={{ fontSize: "0.7em", fontWeight: 800, letterSpacing: "0.08em", color: "#F59E0B", margin: "14px 0 8px" }}>OCORRÊNCIAS QUE PRECISAM DE INTERVENÇÃO{primeiraLista(conv.dados, ["falhas_por_resolver"]).length ? ` (${primeiraLista(conv.dados, ["falhas_por_resolver"]).length}${conv.dados.limite_falhas_apresentadas != null ? `, até ${conv.dados.limite_falhas_apresentadas}` : ""})` : ""}</div>
+                {primeiraLista(conv.dados, ["falhas_por_resolver"]).length === 0 && <div style={{ fontSize: "0.84em", color: "#8A8070", marginBottom: 8 }}>Sem ocorrências por resolver.</div>}
                 {primeiraLista(conv.dados, ["falhas_por_resolver"]).map((f, n) => {
                   const tecnica = f.tecnica === true || /tecnic|técnic/i.test(String(f.tipo || f.categoria || ""));
                   const podeResolver = f.pode_resolver === true || (f.pode_resolver === undefined && !tecnica);
@@ -6236,41 +6050,6 @@ export default function App() {
     setState(prev => ({ ...prev, dicaRegistoMostrada: true }));
   };
 
-  // Pedido MANUAL (comprovativo). Só com o modo manual EXPLICITAMENTE autorizado pelo servidor, com configuração válida e
-  // preço oficial. Não há preços locais nem elegibilidade de trial calculada no dispositivo: a configuração é pedida de
-  // novo no momento da acção e tudo vem dela. Sem ela, nada é criado (a RPC não é chamada).
-  const handleComprovativoEnviado = async (plano, _valorIgnorado) => {
-    // plano === null significa "mudar de plano" — volta ao ecrã de pagamento
-    if (plano === null) {
-      setState(prev => ({ ...prev, comprovativoEnviado: false }));
-      return { ok: true };
-    }
-    const uid = userIdRef.current; const sessao = sessaoId.current;
-    const bloqueio = (texto) => ({ ok: false, erro: texto });
-    if (!uid) return bloqueio("A tua sessão terminou. Entra de novo.");
-    if (plano !== "mensal" && plano !== "anual") return bloqueio("Plano inválido.");
-    const c = await pagConfigurar();
-    if (!mesmaSessao(uid, sessao) || (c.uid && c.uid !== uid)) return bloqueio("A sessão mudou. Tenta de novo.");
-    if (c.estado !== "ok" || !c.dados) return bloqueio(c.rede ? "Sem ligação ao servidor. Não foi enviado nada." : "Não foi possível verificar o método de pagamento. Não foi enviado nada.");
-    setCfgPag({ ...c, uid }); // actualiza o que o ecrã mostra com a configuração acabada de ler
-    const cd = c.dados;
-    if (cd.modo !== "manual" || cd.pagamentos_manuais_disponiveis !== true || cd.pagamentos_temporariamente_indisponiveis === true)
-      return bloqueio(cd.mensagem || "O pagamento manual não está autorizado neste momento. Não foi enviado nada.");
-    if (cd.pode_criar_pagamento_manual !== true)
-      return bloqueio(cd.tem_pagamento_manual_pendente ? "Já tens um pagamento manual por analisar. Aguarda a confirmação." : (cd.mensagem || "Neste momento não é possível enviar um novo pagamento manual."));
-    const pr = precoDoPlano(cd.planos, plano);
-    if (!pr || !(pr.valor > 0)) return bloqueio("O preço oficial deste plano não está disponível. Não foi enviado nada.");
-    if (typeof cd.dentro_do_trial !== "boolean") return bloqueio("A configuração de pagamentos está incompleta. Não foi enviado nada.");
-    // Criar a solicitação de pagamento (status 'pendente' no servidor). NÃO ativa a conta.
-    const r = await criarSolicitacaoPagamento({ plano, valor: pr.valor, dentroTrial: cd.dentro_do_trial });
-    if (!mesmaSessao(uid, sessao)) return bloqueio("A sessão mudou. Verifica o estado do pagamento.");
-    if (r.ok) {
-      setState(prev => ({ ...prev, comprovativoEnviado: true, planoEscolhido: plano }));
-      carregarAcesso(); // o servidor passa a indicar o pagamento pendente (não altera o acesso actual)
-    }
-    return r;
-  };
-
   const handleToggleNotif = (chave) => {
     setState(prev => ({ ...prev, [chave]: !prev[chave] }));
   };
@@ -6371,6 +6150,7 @@ export default function App() {
     setPerfilLido(false); setPerfilFalhou(null);
     metricasPendentes.current = { uid: null, gasto: false, rendimento: false };
     setNotificacoes([]); setMostrarNotificacoes(false);
+    setPagConfirmado(null); pagConfirmadoEmCurso.current = false;
     setGuiaAtivo(null); guiaAutoMostrado.current = false; guiaPagMostrado.current = false; setReinicioOk(false);
     setGuiasSessao({}); guiasPendentes.current = { uid: null, itens: {} };
     if (guiasTimer.current) { clearTimeout(guiasTimer.current); guiasTimer.current = null; }
@@ -6476,19 +6256,31 @@ export default function App() {
   };
   // Pagamento confirmado pelo servidor (a confirmação é só do backend): relê o perfil e a condição de acesso oficiais.
   // Nada é calculado localmente; o acesso só muda quando klaco_consultar_meu_acesso o disser.
-  const handlePagamentoConfirmado = async () => {
-    const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid) return;
-    const perfil = await carregarPerfil(uid);
-    if (!mesmaSessao(uid, sessao)) return;
-    if (perfil) setState(prev => ({ ...prev, ...infoAssinatura(perfil) }));
-    for (let i = 0; i < 4; i++) {
-      const d = await carregarAcesso();
-      if (!mesmaSessao(uid, sessao)) return;
-      if (d && d.acesso_valido === true) break;
-      await new Promise(r => setTimeout(r, 2500));
-      if (!mesmaSessao(uid, sessao)) return;
-    }
-    carregarCfgPag(); carregarConvite();
+  // Espera limitada: nenhuma consulta fica pendurada para sempre.
+  const comLimite = (promessa, ms) => Promise.race([promessa, new Promise(r => setTimeout(() => r(null), ms))]);
+  const atualizarAposPagamento = async () => {
+    const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid || pagConfirmadoEmCurso.current) return;
+    pagConfirmadoEmCurso.current = true;
+    setPagConfirmado({ fase: "a_actualizar", uid });
+    try {
+      let valido = false;
+      for (let i = 0; i < 4 && !valido; i++) {
+        const [perfil, d] = await Promise.all([comLimite(carregarPerfil(uid).catch(() => null), 8000), comLimite(carregarAcesso().catch(() => null), 8000)]);
+        if (!mesmaSessao(uid, sessao)) return;
+        if (perfil) setState(prev => ({ ...prev, ...infoAssinatura(perfil) }));
+        if (d && d.acesso_valido === true) valido = true;
+        else if (i < 3) { await new Promise(r => setTimeout(r, 2000)); if (!mesmaSessao(uid, sessao)) return; }
+      }
+      carregarCfgPag(); carregarConvite();
+      setPagConfirmado({ fase: valido ? "ok" : "por_actualizar", uid });
+    } finally { pagConfirmadoEmCurso.current = false; }
+  };
+  // Pagamento confirmado pelo servidor (a confirmação é só do backend): relê o perfil e a condição de acesso oficiais.
+  // Nada é calculado localmente nem se cria/repete nenhum pagamento; o acesso só muda quando klaco_consultar_meu_acesso o disser.
+  const handlePagamentoConfirmado = () => { atualizarAposPagamento(); };
+  const continuarAposPagamento = () => {
+    setState(prev => prev.parabensPagamentoVisto ? prev : { ...prev, parabensPagamentoVisto: true }); // já foi mostrado o «pagamento confirmado»
+    setPagConfirmado(null); setMostrarPagarJa(false); setScreen("dashboard");
   };
   const carregarConvite = async () => {
     const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid) return;
@@ -6786,6 +6578,9 @@ export default function App() {
   const [conquistaVista, setConquistaVista] = useState(false);
   const [conquistaModal, setConquistaModal] = useState(false);
   const [conviteMomento, setConviteMomento] = useState(false); // modal após 1ª despesa
+  const [pagConfirmado, setPagConfirmado] = useState(null);       // { fase: a_actualizar | ok | por_actualizar, uid } após pagamento confirmado
+  const pagConfirmadoEmCurso = useRef(false);
+  const continuarPagRef = useRef(null);
   const [mostrarPagarJa, setMostrarPagarJa] = useState(false);   // ecrã de pagamento antecipado (durante teste)
   const [mostrarParabens, setMostrarParabens] = useState(false); // "Parabéns, tens acesso" após ativação
   const [guiaAtivo, setGuiaAtivo] = useState(null);   // guia aberto agora: { id, modo: "auto" | "manual", voltarA? }
@@ -6811,9 +6606,16 @@ export default function App() {
     }
   }, [state.estadoConta, state.acessoAte, state.parabensPagamentoVisto, state.setup, contaPaga]);
 
-  // Pagamento por confirmar (manual ou por referência) fora do ecrã da referência: de 30 em 30 s relê a condição oficial e o
+  // Depois de «pagamento confirmado» com o acesso já actualizado: segue sozinho para o Dashboard (há sempre o botão «Continuar»).
+  useEffect(() => {
+    if (!pagConfirmado || pagConfirmado.fase !== "ok") return;
+    const t = setTimeout(() => { if (continuarPagRef.current) continuarPagRef.current(); }, 4000);
+    return () => clearTimeout(t);
+  }, [pagConfirmado]);
+
+  // Pagamento por confirmar fora do ecrã da referência: de 30 em 30 s relê a condição oficial e o
   // perfil, sem logout/login. Só enquanto houver pagamento pendente; pára ao sair/trocar de conta. Não decide nada sozinho.
-  const esperaPagamento = !!userId && perfilLido && !isAdmin && (pagamentoPendenteSrv || !!state.comprovativoEnviado);
+  const esperaPagamento = !!userId && perfilLido && !isAdmin && pagamentoPendenteSrv;
   useEffect(() => {
     if (!esperaPagamento) return;
     const uid = userIdRef.current; const sessao = sessaoId.current;
@@ -7198,6 +7000,40 @@ export default function App() {
           input { -webkit-appearance: none; }
           @keyframes slideUp { from{opacity:0;transform:translateY(16px)} to{opacity:1;transform:translateY(0)} }
         `;
+  continuarPagRef.current = continuarAposPagamento;
+  // Pagamento confirmado pelo servidor: mensagem breve, nova validade (da condição oficial) e saída para o Dashboard.
+  if (pagConfirmado && pagConfirmado.uid === userId) {
+    const f = pagConfirmado.fase;
+    const validade = f === "ok" ? dataCurta(infoAcesso.ate) : null;
+    return (
+      <div style={S.app}>
+        <style>{estiloBase}</style>
+        <div style={S.setup}><div style={{ ...S.setupCard, textAlign: "center" }}>
+          <div style={{ marginBottom: 12 }}><Icone nome="check" size={44} color="#22C55E" /></div>
+          <div style={{ ...S.logo, marginBottom: 8 }}>Pagamento confirmado</div>
+          {f === "a_actualizar" && <p style={{ fontSize: "0.92em", color: "#A09880", lineHeight: 1.6 }}>A actualizar o teu acesso…</p>}
+          {f === "ok" && (
+            <>
+              <p style={{ fontSize: "0.92em", color: "#A09880", lineHeight: 1.6, marginBottom: 6 }}>
+                {nomePlanoSrv ? `Plano ${nomePlanoSrv}` : "A tua subscrição está activa"}{validade ? ` · válido até ${validade}` : ""}
+              </p>
+              <p style={{ fontSize: "0.8em", color: "#8A8070", marginBottom: 18 }}>A abrir o Dashboard…</p>
+              <button onClick={continuarAposPagamento} style={S.btn}>Continuar</button>
+            </>
+          )}
+          {f === "por_actualizar" && (
+            <>
+              <p style={{ fontSize: "0.9em", color: "#A09880", lineHeight: 1.6, marginBottom: 18 }}>
+                O teu pagamento está confirmado, mas ainda não conseguimos actualizar o teu acesso aqui. Não precisas de pagar outra vez.
+              </p>
+              <button onClick={atualizarAposPagamento} style={S.btn}>Tentar de novo</button>
+              <button onClick={continuarAposPagamento} style={{ width: "100%", background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginTop: 10, padding: 8 }}>Continuar</button>
+            </>
+          )}
+        </div></div>
+      </div>
+    );
+  }
   // O perfil diz que o acesso terminou, mas o servidor ainda não confirmou: nunca se declara «expirado» por falta de
   // resposta nem se concede acesso novo. Os dados financeiros ficam guardados.
   if (semConfirmacao) {
@@ -7253,13 +7089,12 @@ export default function App() {
       <div style={S.app}>
         <style>{estiloBase}</style>
         <TrialExpiredScreen
-          comprovativoEnviado={state.comprovativoEnviado && modoPag === "manual"}
           planoInicial={state.planoEscolhido}
-          onComprovativo={handleComprovativoEnviado}
           dentroDoTeste={condicaoSrv ? condicaoSrv === "trial_activo" : !contaPaga}
           renovacao={condicaoSrv ? (condicaoSrv === "subscricao_activa" || condicaoSrv === "acesso_recompensa") : contaPaga}
           diasRestantes={trialDaysLeft}
           onFechar={() => setMostrarPagarJa(false)}
+          onVoltarDefinicoes={() => { setMostrarPagarJa(false); setScreen("settings"); }}
           cfg={cfgAtual} uid={userId} onRecarregarConfig={carregarCfgPag} onConfirmado={handlePagamentoConfirmado} onComoPagar={abrirComoPagar}
         />
         {renderGuia()}
@@ -7273,9 +7108,7 @@ export default function App() {
       <div style={S.app}>
         <style>{estiloBase}</style>
         <TrialExpiredScreen
-          comprovativoEnviado={state.comprovativoEnviado && modoPag === "manual"}
           planoInicial={state.planoEscolhido}
-          onComprovativo={handleComprovativoEnviado}
           subscricaoExpirada={condicaoSrv ? condicaoSrv === "acesso_expirado" : subscricaoExpirada}
           onTrocarConta={handleTrocarConta}
           cfg={cfgAtual} uid={userId} onRecarregarConfig={carregarCfgPag} onConfirmado={handlePagamentoConfirmado} onComoPagar={abrirComoPagar}
