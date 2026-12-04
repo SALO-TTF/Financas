@@ -195,6 +195,24 @@ function diaAnterior(dataIso) {
   return new Date(Date.UTC(a, m - 1, d - 1)).toISOString().slice(0, 10);
 }
 
+// Reforços manuais do período actual (dados.movimentosObjectivos, escritos só pela RPC do servidor). Um movimento só é
+// válido com: id, tipo «reforco_manual», categoria registada (uma das três), valor numérico positivo e período igual
+// ao dataRecebimento actual; cada id conta uma vez (a primeira ocorrência). A categoria é a do próprio movimento
+// (m.categoria), por isso não depende de o objectivo ainda existir nem de ter mudado de categoria.
+function movimentosReforcoPeriodo(st) {
+  const periodo = soData(st && st.dataRecebimento);
+  if (!periodo) return [];
+  const vistos = new Set();
+  return (Array.isArray(st.movimentosObjectivos) ? st.movimentosObjectivos : []).filter(m => {
+    if (!m || typeof m !== "object" || m.id === undefined || m.id === null || m.id === "") return false;
+    const chave = String(m.id);
+    if (vistos.has(chave)) return false;
+    vistos.add(chave);
+    return m.tipo === "reforco_manual" && soData(m.periodo) === periodo && IDS_CATS.includes(m.categoria)
+      && typeof m.valor === "number" && Number.isFinite(m.valor) && m.valor > 0;
+  });
+}
+
 function calcularFinancas(state, hoje = hojeLuanda()) {
   const st = state || {};
   const pct = {};
@@ -214,6 +232,17 @@ function calcularFinancas(state, hoje = hojeLuanda()) {
   const extras = entradasCiclo.reduce((t, e) => t + numSeguro(e && e.valor), 0);
   const objectivos = Array.isArray(st.objectivos) ? st.objectivos : [];
 
+  // Reforços manuais do período actual: descontam-se do saldo da categoria registada no próprio movimento, além da
+  // reserva mensal. O campo «acumulado» NÃO é descontado aqui: é só o progresso do objectivo.
+  const reforcosCat = {}, reforcosObjectivo = {};
+  if (!aguardaPrimeiroPagamento) {
+    movimentosReforcoPeriodo(st).forEach(m => {
+      reforcosCat[m.categoria] = (reforcosCat[m.categoria] || 0) + m.valor;
+      const idObj = m.objectivo_id !== undefined ? m.objectivo_id : (m.objetivo_id !== undefined ? m.objetivo_id : m.objectivoId);
+      if (idObj !== undefined && idObj !== null) reforcosObjectivo[idObj] = (reforcosObjectivo[idObj] || 0) + m.valor;
+    });
+  }
+
   const cats = {};
   IDS_CATS.forEach(c => {
     const transportado = numSeguro(st.saldoTransportado && st.saldoTransportado[c]);
@@ -221,11 +250,13 @@ function calcularFinancas(state, hoje = hojeLuanda()) {
     const gasto = despesasCiclo.filter(d => d && d.categoria === c).reduce((t, d) => t + numSeguro(d.valor), 0);
     const reservado = aguardaPrimeiroPagamento ? 0
       : objectivos.filter(o => o && o.categoria === c).reduce((t, o) => t + numSeguro(o.poupancaMensal), 0);
+    const reforcos = numSeguro(reforcosCat[c]);
     const orcamento = transportado + doPeriodo;
-    const disponivel = orcamento - gasto - reservado;
+    const disponivel = orcamento - gasto - reservado - reforcos;
     cats[c] = {
       transportado: arred2(transportado), doPeriodo: arred2(doPeriodo), orcamento: arred2(orcamento),
-      gasto: arred2(gasto), reservado: arred2(reservado), disponivel: arred2(disponivel),
+      gasto: arred2(gasto), reservado: arred2(reservado), reforcos: arred2(reforcos), comprometido: arred2(reservado + reforcos),
+      disponivel: arred2(disponivel),
       consumo: CATS_CONSUMO.includes(c),
       hoje: CATS_CONSUMO.includes(c) ? arred2(disponivel / dias) : null,
     };
@@ -245,6 +276,9 @@ function calcularFinancas(state, hoje = hojeLuanda()) {
     pct, salario: arred2(salario), extras: arred2(extras), cats, despesasCiclo, entradasCiclo,
     totalGasto: arred2(IDS_CATS.reduce((t, c) => t + cats[c].gasto, 0)),
     totalReservado: arred2(IDS_CATS.reduce((t, c) => t + cats[c].reservado, 0)),
+    totalReforcos: arred2(IDS_CATS.reduce((t, c) => t + cats[c].reforcos, 0)),
+    totalComprometido: arred2(IDS_CATS.reduce((t, c) => t + cats[c].comprometido, 0)),
+    reforcosObjectivo,
     disponivelConsumo: arred2(disponivelConsumo),
     saldoReal: arred2(saldoReal),
     limiteDiario: arred2(disponivelConsumo / dias),
@@ -271,7 +305,7 @@ function fecharCiclo(state, opcoes = {}, hoje = hojeLuanda()) {
   IDS_CATS.forEach(c => {
     const gasto = despesas.filter(d => d && d.categoria === c && dentro(d)).reduce((t, d) => t + numSeguro(d.valor), 0);
     gastoPorCat[c] = arred2(gasto);
-    saldoTransportado[c] = arred2(fin.cats[c].transportado + (fin.salario + extras) * fin.pct[c] / 100 - gasto - fin.cats[c].reservado);
+    saldoTransportado[c] = arred2(fin.cats[c].transportado + (fin.salario + extras) * fin.pct[c] / 100 - gasto - fin.cats[c].comprometido);
   });
 
   // Lançamentos antigos sem data ficam com a véspera do novo ciclo, para não voltarem a ser contados.
@@ -350,6 +384,7 @@ function validarEdicaoDatas(state, { dataRecebimento, proximoPagamento, primeiro
   }
   const temHistorico = Array.isArray(state.historicoPeriodos) && state.historicoPeriodos.length > 0;
   const recMudou = rec !== soData(state.dataRecebimento);
+  if (recMudou && movimentosReforcoPeriodo(state).length > 0) return "Não podes alterar a data de início do ciclo enquanto existirem reforços de objectivos neste período.";
   const proxMudou = prox !== soData(state.proximoPagamento);
   if (recMudou && temHistorico) return "O período actual já começou; esta data não se altera aqui.";
   if (recMudou && rec > hoje) return "A data do último pagamento não pode ser no futuro.";
@@ -684,19 +719,43 @@ async function upsertPerfil(user, extra = {}) {
 // Usado no fim do setup e ao editar dados. O estado local é atualizado só depois.
 async function guardarNome(userId, nome) {
   if (!userId || !nome) return { ok: false };
+  // Só muda a coluna «nome»: NÃO toca em atualizado_em, que é a referência da gravação condicional de perfis.dados.
+  // Assim a referência (refServidor) continua a corresponder ao estado financeiro lido e nunca avança isoladamente.
   const { error } = await supabase
     .from("perfis")
-    .update({ nome, atualizado_em: new Date().toISOString() })
+    .update({ nome })
     .eq("id", userId);
   if (error) { console.error("guardarNome:", error.message); return { ok: false, erro: error.message }; }
   return { ok: true };
 }
 
+// Último perfis.atualizado_em lido (ou confirmado numa gravação) desta conta. A gravação de perfis.dados só se aplica se a
+// linha ainda tiver este valor: se outro aparelho ou o servidor a alterou entretanto, não se grava nada (ver guardarDados).
+let refServidor = { uid: null, valor: undefined };
+
 // Carrega o perfil do utilizador autenticado
 async function carregarPerfil(userId) {
   const { data, error } = await supabase.from("perfis").select("*").eq("id", userId).single();
   if (error) { console.error("carregarPerfil:", error.message); return null; }
+  refServidor = { uid: userId, valor: data && data.atualizado_em !== undefined ? data.atualizado_em : null }; // base da gravação condicional
   return data;
+}
+// Compara dois objectos de dados independentemente da ordem das chaves.
+const dadosIguais = (a, b) => {
+  const norm = (v) => Array.isArray(v) ? v.map(norm) : (v && typeof v === "object")
+    ? Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])) : v;
+  try { return JSON.stringify(norm(a)) === JSON.stringify(norm(b)); } catch (e) { return false; }
+};
+// Depois de um reinício confirmado: lê o perfil e só avança a referência (atualizado_em) se os dados lidos forem
+// exactamente os que a app vai passar a usar (os do reinício). Devolve false se não coincidirem ou não for possível
+// ler: a referência fica como estava e quem chama recupera os dados do servidor.
+async function actualizarReferenciaServidor(userId, dadosEsperados) {
+  try {
+    const { data, error } = await supabase.from("perfis").select("dados, atualizado_em").eq("id", userId).single();
+    if (error || !data || !dadosIguais(data.dados || {}, dadosEsperados || {})) return false;
+    refServidor = { uid: userId, valor: data.atualizado_em !== undefined ? data.atualizado_em : null };
+    return true;
+  } catch (e) { return false; }
 }
 
 // Persiste o estado da app em perfis.dados (chamado com debounce).
@@ -704,31 +763,34 @@ async function carregarPerfil(userId) {
 // a app tinha já não são os actuais (reinício financeiro feito entretanto, p. ex. noutro aparelho).
 // Em caso de conflito NÃO se reenvia nada: a app recarrega os dados do servidor.
 async function guardarDados(userId, dados) {
+  // Gravação condicional: só se aplica se perfis.atualizado_em ainda for o que a app leu (ou confirmou na gravação anterior).
+  if (refServidor.uid !== userId || refServidor.valor === undefined) { console.error("guardarDados: sem referência do servidor"); return false; }
+  const antes = refServidor.valor;
+  const novo = new Date().toISOString();
   let resp;
   try {
-    resp = await supabase
-      .from("perfis")
-      .update({ dados, atualizado_em: new Date().toISOString() })
-      .eq("id", userId)
-      .select("id"); // devolve a linha realmente actualizada: sem ela (RLS, linha inexistente) a gravação NÃO conta
+    let q = supabase.from("perfis").update({ dados, atualizado_em: novo }).eq("id", userId);
+    q = antes === null ? q.is("atualizado_em", null) : q.eq("atualizado_em", antes);
+    resp = await q.select("id, atualizado_em"); // devolve a linha realmente actualizada
   } catch (e) {
     console.error("guardarDados:", e);
     return false; // falha de rede: nada foi confirmado
   }
   const { data, error } = resp || {};
   if (error) {
-    if (error.code === "KL001" || /revisao_financeira_desactualizada/.test(error.message || "")) {
+    if (error.code === "KL001" || error.code === "KL002" || /revisao_financeira_desactualizada/.test(error.message || "")) {
       console.error("guardarDados: dados desactualizados (revisão financeira)");
       return "conflito";
     }
     console.error("guardarDados:", error.message);
     return false;
   }
-  // O Supabase não devolve erro quando nenhuma linha é actualizada (RLS, perfil inexistente): confirma-se a linha.
+  // O Supabase não devolve erro quando nenhuma linha é actualizada: aqui é conflito (a linha mudou desde a última leitura).
   if (!Array.isArray(data) || data.length !== 1 || data[0]?.id !== userId) {
-    console.error("guardarDados: nenhuma linha foi actualizada");
-    return false;
+    console.error("guardarDados: nenhuma linha foi actualizada (dados alterados entretanto)");
+    return "conflito";
   }
+  if (refServidor.uid === userId && refServidor.valor === antes) refServidor = { uid: userId, valor: data[0].atualizado_em || novo };
   return true; // o servidor confirmou que o perfil foi actualizado
 }
 
@@ -877,6 +939,24 @@ async function executarReinicioFinanceiro({ operacao, revisao, apagarObjectivos,
       return { estado: "ok", dados: data.dados, revisao: Number(data.revisao) };
     }
     if (data.codigo === "revisao_desactualizada") return { estado: "conflito", dados: data.dados || null, revisao: Number(data.revisao) || 0 };
+    return { estado: "recusado", codigo: data.codigo || "erro" };
+  } catch (e) { return { estado: "incerto" }; }
+}
+// Reforço manual de um objectivo (RPC klaco_registar_reforco_objectivo). Só o servidor regista e confirma.
+// Resultado: { estado: "ok", jaAplicado } | "conflito" (KL001/KL002/revisão desactualizada) | "recusado" | "incerto" (sem resposta fiável).
+const eConflitoReforco = (txt) => /KL00[12]|desactualizad|revisao_/i.test(String(txt || ""));
+async function registarReforcoObjectivo({ operacao, objectivoId, valor, revisao, periodo }) {
+  try {
+    const { data, error } = await supabase.rpc("klaco_registar_reforco_objectivo", {
+      p_operacao: operacao, p_objectivo_id: objectivoId, p_valor: valor, p_revisao_esperada: revisao, p_periodo: periodo,
+    });
+    if (error) {
+      if (eConflitoReforco(error.code) || eConflitoReforco(error.message)) return { estado: "conflito" };
+      return error.code ? { estado: "recusado", codigo: error.code } : { estado: "incerto" };
+    }
+    if (!data || typeof data !== "object" || typeof data.ok !== "boolean") return { estado: "incerto" };
+    if (data.ok === true) return { estado: "ok", jaAplicado: data.ja_aplicado === true };
+    if (eConflitoReforco(data.codigo) || eConflitoReforco(data.erro)) return { estado: "conflito" };
     return { estado: "recusado", codigo: data.codigo || "erro" };
   } catch (e) { return { estado: "incerto" }; }
 }
@@ -1995,9 +2075,8 @@ function DashboardScreen({ state, onAddExpense, onAddEntrada, onOpenCharts, onOp
         {CATS.map(c => {
           const fc = fin.cats[c.id];
           const gasto = fc.gasto;
-          const reservado = fc.reservado;
           const orc = fc.orcamento;                 // transportado + parte do salário e das entradas extra
-          const totalUsado = gasto + reservado;
+          const totalUsado = gasto + fc.comprometido;   // reserva mensal + reforços dos objectivos
           const pctUsed = orc > 0 ? Math.min(100, (totalUsado / orc) * 100) : (totalUsado > 0 ? 100 : 0);
           const over = fc.disponivel < 0;
           const restante = fc.disponivel;
@@ -2033,7 +2112,7 @@ function DashboardScreen({ state, onAddExpense, onAddEntrada, onOpenCharts, onOp
               </div>
               {!aguardaPrimeiroPagamento && (
                 <div style={{ fontSize: "0.75em", color: "#9F9582", marginTop: 8 }}>
-                  {fmtKz(gasto)}{reservado > 0 ? ` + ${fmtKz(reservado)} obj.` : ""} de {fmtKz(orc)} ({pct[c.id]}%)
+                  {fmtKz(gasto)}{fc.comprometido > 0 ? ` + ${fmtKz(fc.comprometido)} obj.` : ""} de {fmtKz(orc)} ({pct[c.id]}%)
                   {fc.transportado !== 0 && (
                     <div style={{ marginTop: 3 }}>
                       {fc.transportado > 0
@@ -2579,6 +2658,21 @@ function EditarDadosScreen({ state, onSave, onBack, reinicioOk = false, onReinic
 // O sucesso só é mostrado depois de o servidor confirmar (RPC reiniciar_vida_financeira). O aviso do
 // início aparece sempre que a operação é iniciada, mesmo que o guia já tenha sido visto.
 const FRASE_REINICIO = "RECOMEÇAR";
+// Operações de reforço com resultado incerto: o UUID guarda-se (antes de chamar a RPC) em localStorage por utilizador,
+// para sobreviver a actualizar a página; só se apaga com resultado definitivo (aplicado ou recusado) ou ao fim de 30 dias.
+const chaveOpsReforco = (uid) => `klaco_reforcos_incertos:${uid}`;
+const opsReforcoMemoria = {};
+function lerOpsReforco(uid) {
+  let ops = null;
+  try { ops = JSON.parse(localStorage.getItem(chaveOpsReforco(uid)) || "null"); } catch (e) { /* sem armazenamento */ }
+  if (!ops || typeof ops !== "object" || Array.isArray(ops)) ops = opsReforcoMemoria[uid] || {};
+  const limite = Date.now() - 30 * 86400000;
+  return Object.fromEntries(Object.entries(ops).filter(([, o]) => o && typeof o.operacao === "string" && Number(o.criadoEm) > limite));
+}
+function gravarOpsReforco(uid, ops) {
+  opsReforcoMemoria[uid] = ops;
+  try { localStorage.setItem(chaveOpsReforco(uid), JSON.stringify(ops)); } catch (e) { /* fica em memória */ }
+}
 const novoUuid = () => (typeof crypto !== "undefined" && crypto.randomUUID)
   ? crypto.randomUUID()
   : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => { const r = (Math.random() * 16) | 0; return (c === "x" ? r : (r & 0x3) | 0x8).toString(16); });
@@ -2938,6 +3032,22 @@ const GUIAS = [
         texto: "O cálculo usa apenas o que tens disponível em Necessidades e Qualidade de Vida, dividido pelos dias que faltam até ao próximo pagamento." },
       { titulo: "O Investimento fica à parte",
         texto: "O dinheiro do Investimento não entra neste número. Continua a contar no teu saldo total, no histórico e nos gráficos." },
+    ],
+  },
+  {
+    // Só se abre à mão (Guias nas Definições): não interrompe ninguém ao entrar nos objectivos.
+    id: "objectivos", versao: 1, funcionalidade: "objectivos", ecra: "goals", requer: null, semAuto: true,
+    titulo: "Os teus objectivos",
+    descricao: "Reserva mensal, valor acumulado e reforço adicional.",
+    passos: [
+      { titulo: "Reserva mensal",
+        texto: "É o valor que separas todos os meses para o objectivo. Sai logo do dinheiro disponível da categoria, mesmo que ainda não o tenhas posto de parte." },
+      { titulo: "Reforço adicional",
+        texto: "É um valor extra que registas à mão, além da reserva mensal. Também sai do dinheiro disponível da categoria, no período em que o registas, e só conta uma vez." },
+      { titulo: "Valor acumulado",
+        texto: "É o que já juntaste para o objectivo. Só o valor acumulado faz subir o progresso: a reserva mensal sozinha não conta, e cada reforço soma ao acumulado." },
+      { titulo: "O que podes gastar",
+        texto: "O dinheiro disponível da categoria já tem descontadas todas as reservas mensais e todos os reforços. O Investimento continua fora do valor que podes gastar hoje." },
     ],
   },
   {
@@ -3340,6 +3450,8 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
   const [addandoId, setAddandoId] = useState(null);      // objetivo a receber poupança
   const [valorAdd, setValorAdd] = useState("");
   const [valorAddDisplay, setValorAddDisplay] = useState("");
+  const [aEnviarReforco, setAEnviarReforco] = useState(false);
+  const [erroReforco, setErroReforco] = useState(null);
   const [editandoId, setEditandoId] = useState(null);    // objetivo em edição (null = criar novo)
   const [acumulacaoAuto, setAcumulacaoAuto] = useState(false); // acumula a poupança mensal sozinho
   const [acumuladoEdit, setAcumuladoEdit] = useState("");
@@ -3406,9 +3518,9 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
           <div style={{ display: "flex", flexDirection: "column", gap: 12, marginBottom: 20 }}>
             {objectivos.map(obj => {
               const cat = CATS.find(c => c.id === obj.categoria);
-              const orcCat = fin.cats[obj.categoria] ? fin.cats[obj.categoria].orcamento : 0;
-              const gastoCat = fin.cats[obj.categoria] ? fin.cats[obj.categoria].gasto : 0;
-              const dispCat = orcCat - gastoCat - obj.poupancaMensal;
+              // Saldo da categoria: o do dashboard (todas as reservas mensais e reforços dos objectivos da categoria).
+              const dispCat = fin.cats[obj.categoria] ? fin.cats[obj.categoria].disponivel : 0;
+              const reforcoObj = numSeguro(fin.reforcosObjectivo[obj.id]);
               const pctConcluido = Math.min(100, (obj.acumulado / obj.valorAlvo) * 100);
               const mesesRestantes = obj.poupancaMensal > 0
                 ? Math.ceil((obj.valorAlvo - obj.acumulado) / obj.poupancaMensal)
@@ -3446,7 +3558,7 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                       <div style={{ position: "absolute", left: 0, top: 0, height: "100%", width: `${pctConcluido}%`, background: cat?.color, borderRadius: 4, transition: "width 0.5s" }} />
                     </div>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.7em", marginTop: 4 }}>
-                      <span style={{ color: cat?.color, fontWeight: 700 }}>{pctConcluido.toFixed(0)}% concluído</span>
+                      <span style={{ color: cat?.color, fontWeight: 700 }}>{String(Math.round(pctConcluido * 10) / 10).replace(".", ",")}% concluído</span>
                       {mesesRestantes && <span style={{ color: "#8A8070" }}>~{mesesRestantes} meses para atingir</span>}
                     </div>
                   </div>
@@ -3457,6 +3569,12 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                       <span style={{ color: "#8A8070" }}>Poupança mensal para objectivo</span>
                       <span style={{ color: "#F59E0B", fontWeight: 700 }}>-{fmtKz(obj.poupancaMensal)}</span>
                     </div>
+                    {reforcoObj > 0 && (
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75em", marginTop: 6 }}>
+                        <span style={{ color: "#8A8070" }}>Reforços adicionais neste período</span>
+                        <span style={{ color: "#F59E0B", fontWeight: 700 }}>-{fmtKz(reforcoObj)}</span>
+                      </div>
+                    )}
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75em", marginTop: 6 }}>
                       <span style={{ color: "#8A8070" }}>Disponível restante em {cat?.label}</span>
                       <span style={{ fontWeight: 700, color: dispCat >= 0 ? "#22C55E" : "#EF4444" }}>{fmtKz(Math.max(0, dispCat))}</span>
@@ -3466,6 +3584,7 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                   {/* Registar poupança neste objectivo */}
                   {pctConcluido < 100 && (
                     addandoId === obj.id ? (
+                      <>
                       <div style={{ marginTop: 10, display: "flex", gap: 8 }}>
                         <input
                           autoFocus
@@ -3476,21 +3595,29 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                           style={{ flex: 1, background: "#0A0A0A", border: "1px solid #2A2A2A", borderRadius: 10, padding: "10px 12px", color: "#DDD", fontSize: "0.85em", fontFamily: "inherit" }}
                         />
                         <button
-                          disabled={!valorAdd}
-                          onClick={() => {
-                            onAddToGoal(obj.id, parseInt(valorAdd));
-                            setAddandoId(null); setValorAdd(""); setValorAddDisplay("");
+                          disabled={!valorAdd || aEnviarReforco}
+                          onClick={async () => {
+                            if (aEnviarReforco) return;
+                            setAEnviarReforco(true); setErroReforco(null);
+                            const r = await onAddToGoal(obj.id, parseInt(valorAdd));
+                            setAEnviarReforco(false);
+                            if (r && r.duplicado) return;
+                            if (r && r.ok) { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); }
+                            else setErroReforco((r && r.mensagem) || "Não foi possível registar o reforço.");
                           }}
-                          style={{ background: cat?.color, border: "none", borderRadius: 10, padding: "10px 14px", color: "#000", fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit", opacity: valorAdd ? 1 : 0.4 }}>
-                          Guardar
+                          style={{ background: cat?.color, border: "none", borderRadius: 10, padding: "10px 14px", color: "#000", fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit", opacity: valorAdd && !aEnviarReforco ? 1 : 0.4 }}>
+                          {aEnviarReforco ? "A guardar…" : "Guardar"}
                         </button>
                         <button
-                          onClick={() => { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); }}
+                          disabled={aEnviarReforco}
+                          onClick={() => { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); setErroReforco(null); }}
                           style={{ background: "transparent", border: "1px solid #222", borderRadius: 10, padding: "10px 12px", color: "#8A8070", cursor: "pointer", fontFamily: "inherit", fontSize: "0.82em" }}><Icone nome="x" size={20} /></button>
                       </div>
+                      {erroReforco && <div role="alert" style={{ fontSize: "0.78em", color: "#EF4444", marginTop: 6, lineHeight: 1.4 }}>{erroReforco}</div>}
+                      </>
                     ) : (
                       <button
-                        onClick={() => setAddandoId(obj.id)}
+                        onClick={() => { setErroReforco(null); setAddandoId(obj.id); }}
                         style={{ width: "100%", marginTop: 10, background: `${cat?.color}18`, border: `1px solid ${cat?.color}55`, borderRadius: 10, padding: "10px", color: cat?.color, fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit" }}>
                         + Registar poupança
                       </button>
@@ -3651,7 +3778,7 @@ function ChartsScreen({ state, onBack }) {
   // não se compara com o orçamento de um só.
   const catTotals = CATS.map(c => ({
     ...c,
-    gasto: fin.cats[c.id].gasto + fin.cats[c.id].reservado,
+    gasto: fin.cats[c.id].gasto + fin.cats[c.id].comprometido,
     orcamento: fin.cats[c.id].orcamento,
   }));
 
@@ -6208,6 +6335,7 @@ export default function App() {
   // Durante um reinício em curso não se grava (o reinício trata de gravar e de actualizar o estado).
   useEffect(() => {
     if (!userId || !podeGravar.current || reinicioEmCurso.current || reinicioPendenteRef.current || conflitoRef.current) return;
+    if (sincRef.current === state) return; // já é o que o servidor confirmou (acabado de ler ou gravar): nada a gravar, sem ciclos de conflito
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(async () => {
       saveTimer.current = null;
@@ -6692,6 +6820,9 @@ export default function App() {
       // Só um resultado definitivo apaga o registo (e só se proprietário e UUID corresponderem); incerto mantém-no.
       if (r.estado !== "incerto") descartarReinicioPendente(uid, reg.operacaoId);
       if (r.estado === "ok") {
+        const referenciaOk = await actualizarReferenciaServidor(uid, r.dados);
+        if (!mesmaSessao(uid, sessao)) return { estado: "recusado", codigo: "sessao_alterada" };
+        if (!referenciaOk && tratarConflitoRef.current) tratarConflitoRef.current(); // dados e referência não coincidem: recupera do servidor
         metricasPendentes.current = { uid, gasto: false, rendimento: false };
         cargaRef.current = true; // estado devolvido pelo servidor → cache sincronizado
         setState(prev => aplicarReinicioLocal(prev, r.dados, r.revisao));
@@ -6714,6 +6845,9 @@ export default function App() {
     if (!mesmaSessao(uid, sessao)) return { estado: "incerto" };
     if (!c) return { estado: "incerto" };
     if (c.aplicado) {
+      const referenciaOk = await actualizarReferenciaServidor(uid, c.dados);
+      if (!mesmaSessao(uid, sessao)) return { estado: "incerto" };
+      if (!referenciaOk && tratarConflitoRef.current) tratarConflitoRef.current(); // dados e referência não coincidem: recupera do servidor
       descartarReinicioPendente(uid, operacao);
       metricasPendentes.current = { uid, gasto: false, rendimento: false };
       cargaRef.current = true;
@@ -6802,13 +6936,64 @@ export default function App() {
     setState(prev => ({ ...prev, objectivos: (prev.objectivos || []).filter(g => g.id !== id) }));
   };
 
-  const handleAddToGoal = (id, valor) => {
-    setState(prev => ({
-      ...prev,
-      objectivos: (prev.objectivos || []).map(g =>
-        g.id === id ? { ...g, acumulado: (g.acumulado || 0) + valor } : g
-      ),
-    }));
+  // Reforço de um objectivo: SÓ pela RPC do servidor (sem gravação directa alternativa). O ecrã só muda depois de o
+  // servidor confirmar, e então os dados são lidos do servidor (também quando ja_aplicado é true). O identificador da
+  // operação mantém-se entre tentativas do mesmo pedido, para o servidor nunca aplicar o mesmo reforço duas vezes.
+  const reforcoEmCurso = useRef(false);
+  const handleAddToGoal = async (id, valor) => {
+    if (!userId) return { ok: false, mensagem: "Sessão indisponível. Entra de novo." };
+    if (reforcoEmCurso.current) return { ok: false, duplicado: true };
+    if (reinicioPendenteRef.current) return { ok: false, mensagem: "Há um reinício financeiro por confirmar. Confirma-o primeiro." };
+    if (reinicioEmCurso.current || conflitoRef.current) return { ok: false, mensagem: "Está a decorrer outra operação. Tenta daqui a pouco." };
+    const base = estadoActualRef.current || state;
+    const periodo = soData(base.dataRecebimento);
+    const quantia = Math.floor(Number(valor));
+    const obj = (base.objectivos || []).find(g => g && g.id === id);
+    if (!obj || !(quantia > 0) || !periodo) return { ok: false, mensagem: "Indica um valor válido." };
+    if (base.semEntradaInicial) return { ok: false, mensagem: "Só podes registar reforços depois de receberes o rendimento." };
+    reforcoEmCurso.current = true;
+    const meu = { tipo: "reforco" };
+    reinicioEmCurso.current = meu;        // pausa a gravação automática enquanto a operação decorre
+    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    const uid = userId; const sessao = sessaoId.current;
+    try {
+      await esperarGravacoes();
+      if (!mesmaSessao(uid, sessao)) return { ok: false };
+      // Resolve primeiro o que está por gravar (gravação condicional pela revisão): a RPC trabalha sobre os dados do servidor.
+      const actual = estadoActualRef.current || state;
+      if (sincRef.current !== actual) {
+        const { r, sessao: sg } = await gravarEstado(actual, { proprio: true });
+        if (r === "sessao" || sg !== sessaoId.current || !mesmaSessao(uid, sessao)) return { ok: false };
+        if (r === "conflito") { if (tratarConflitoRef.current) tratarConflitoRef.current(); return { ok: false, mensagem: "Os teus dados foram alterados noutro aparelho. Carregámos o que está guardado; confirma e tenta de novo." }; }
+        if (r !== true) return { ok: false, mensagem: "Não foi possível guardar as tuas alterações antes do reforço. Verifica a ligação e tenta de novo." };
+        sincRef.current = actual;
+      }
+      const revisao = (estadoActualRef.current || state).revisaoFinanceira || 0;
+      const chave = `${uid}|${id}|${quantia}|${periodo}`;
+      const ops = lerOpsReforco(uid);
+      if (!ops[chave]) { ops[chave] = { operacao: novoUuid(), criadoEm: Date.now() }; }
+      gravarOpsReforco(uid, ops);          // guardado ANTES da chamada: sobrevive a actualizar a página
+      const esquecerOp = () => { const o = lerOpsReforco(uid); delete o[chave]; gravarOpsReforco(uid, o); };
+      const res = await registarReforcoObjectivo({ operacao: ops[chave].operacao, objectivoId: id, valor: quantia, revisao, periodo });
+      if (!mesmaSessao(uid, sessao)) return { ok: false };
+      if (res.estado === "ok") {
+        esquecerOp();
+        const lido = await recarregarDoServidor();   // dados confirmados pelo servidor (movimentos, acumulado, revisão)
+        if (!mesmaSessao(uid, sessao)) return { ok: false };
+        if (!lido && tratarConflitoRef.current) tratarConflitoRef.current(); // repete a leitura e mantém as gravações suspensas até lá
+        return { ok: true, jaAplicado: !!res.jaAplicado };
+      }
+      if (res.estado === "conflito") {
+        if (tratarConflitoRef.current) tratarConflitoRef.current();
+        return { ok: false, mensagem: "Os teus dados foram alterados noutro aparelho. Carregámos o que está guardado; confirma e tenta de novo." };
+      }
+      if (res.estado === "recusado") { esquecerOp(); return { ok: false, mensagem: "Não foi possível registar o reforço." }; }
+      return { ok: false, mensagem: "Não conseguimos confirmar o reforço. Verifica a ligação e tenta de novo: não será registado duas vezes." };
+    } finally {
+      reforcoEmCurso.current = false;
+      if (reinicioEmCurso.current === meu) reinicioEmCurso.current = null;
+      if (mesmaSessao(uid, sessao)) setTickGravar(t => t + 1);
+    }
   };
 
   const handleDeleteEtiqueta = (catId, nome) => {
