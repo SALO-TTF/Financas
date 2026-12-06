@@ -558,6 +558,251 @@ async function chamarRpc(nome, args) {
   } catch (e) { return { ok: false, erro: String((e && e.message) || e), codigo: null, rede: true, uid }; }
 }
 
+// ── Notificações Web Push ─────────────────────────────────────────────────────
+// O backend gere dispositivos, consentimento e envio; a app só activa/desactiva e regista este navegador.
+// As preferências Push vivem SÓ nas RPCs próprias (nunca em perfis.dados). Os metadados locais (a quem pertence a
+// subscrição deste navegador) ficam em localStorage associados ao utilizador autenticado.
+const WP_CATEGORIAS = [
+  ["lembretes", "Lembretes", "Lembrete diário da Klaco"],
+  ["alertas_financeiros", "Alertas", "Avisos importantes sobre o teu dia a dia"],
+  ["objectivos", "Objectivos", "Novidades sobre os teus objectivos"],
+  ["subscricoes", "Subscrição", "Teste grátis e acesso à Klaco"],
+  ["pagamentos", "Pagamentos", "Estado dos teus pagamentos"],
+  ["convites", "Convites", "Convites e recompensas"],
+  ["novidades", "Novidades", "Novidades e promoções da Klaco"],
+];
+const WP_CHAVE_DONO = "klaco_webpush_dono";
+const WP_CHAVE_PEND = (uid) => `klaco_webpush_pend:${uid}`;
+const wpVapid = () => (typeof process !== "undefined" && process.env && process.env.REACT_APP_VAPID_PUBLIC_KEY) || "";
+const wpSuportado = () => typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const wpEIos = () => /iPad|iPhone|iPod/.test(navigator.userAgent || "") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const wpInstalada = () => (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
+function wpChaveParaBytes(b64url) {
+  const b64 = String(b64url).trim().replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(String(b64url).trim().length / 4) * 4, "=");
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  if (bytes.length !== 65 || bytes[0] !== 4) throw new Error("chave VAPID inválida");
+  return bytes;
+}
+// A subscrição existente só é nossa se foi criada com a chave pública VAPID actual (se o navegador não a revelar, aceita-se).
+function wpChaveCompativel(sub, bytes) {
+  try {
+    const k = sub && sub.options && sub.options.applicationServerKey;
+    if (!k || !bytes) return true;
+    const a = new Uint8Array(k);
+    return a.length === bytes.length && a.every((v, i) => v === bytes[i]);
+  } catch (e) { return true; }
+}
+const wpLerDono = () => { try { const o = JSON.parse(window.localStorage.getItem(WP_CHAVE_DONO) || "null"); return o && typeof o.uid === "string" ? o : null; } catch (e) { return null; } };
+const wpGravarDono = (o) => { try { window.localStorage.setItem(WP_CHAVE_DONO, JSON.stringify(o)); return true; } catch (e) { return false; } };
+const wpLimparDono = () => { try { window.localStorage.removeItem(WP_CHAVE_DONO); } catch (e) {} };
+// Dispositivos registados no servidor cuja desactivação ficou por fazer (sem sessão ou sem ligação): resolvem-se quando
+// essa mesma conta volta a ter sessão. Nunca se usam com outra conta.
+const wpPendLer = (uid) => { try { const l = JSON.parse(window.localStorage.getItem(WP_CHAVE_PEND(uid)) || "[]"); return Array.isArray(l) ? l.filter(x => x != null).map(String) : []; } catch (e) { return []; } };
+const wpPendGravar = (uid, lista) => { try { if (lista.length) window.localStorage.setItem(WP_CHAVE_PEND(uid), JSON.stringify(lista)); else window.localStorage.removeItem(WP_CHAVE_PEND(uid)); } catch (e) {} };
+const wpPendAdd = (uid, id) => { if (!uid || id == null) return; const l = wpPendLer(uid); if (!l.includes(String(id))) { l.push(String(id)); wpPendGravar(uid, l); } };
+const wpPendRemover = (uid, id) => wpPendGravar(uid, wpPendLer(uid).filter(x => x !== String(id)));
+
+// Operações sobre a subscrição deste navegador executam-se uma de cada vez (nesta página e, com Web Locks, entre separadores).
+// wpEpoca sobe quando a conta muda ou termina sessão: operações iniciadas pela conta anterior abandonam-se.
+let wpCadeia = Promise.resolve();
+let wpEpoca = 0;
+let wpUidAtual;
+const WP_CHAVE_TRANCA = "klaco_webpush_tranca";
+const WP_TAB = Math.random().toString(36).slice(2) + Date.now().toString(36);
+// Sem Web Locks não há exclusão garantida entre separadores. Usa-se uma «tranca com validade» em localStorage (escrever,
+// esperar e confirmar), que reduz mas não elimina a corrida; por isso as operações de activação são ESTRITAS: se a tranca
+// está com outro separador (ou se não é possível verificá-la) recusam-se, em vez de assumir que estão protegidas.
+// As operações destrutivas (cancelar, desactivar) são idempotentes e verificam identidade, época e endpoint.
+const wpTrancaLer = () => { try { return JSON.parse(window.localStorage.getItem(WP_CHAVE_TRANCA) || "null"); } catch (e) { return undefined; } };
+const wpTrancaMinha = () => { const t = wpTrancaLer(); return !!(t && t.id === WP_TAB); };
+function wpTrancaTentar() {                       // true = escrita feita, false = ocupada por outro separador, null = armazenamento indisponível
+  try {
+    const t = wpTrancaLer();
+    if (t === undefined) return null;
+    if (t && t.id !== WP_TAB && Number(t.ate) > Date.now()) return false;
+    window.localStorage.setItem(WP_CHAVE_TRANCA, JSON.stringify({ id: WP_TAB, ate: Date.now() + 30000 }));
+    return true;
+  } catch (e) { return null; }
+}
+const wpTrancaLargar = () => { try { if (wpTrancaMinha()) window.localStorage.removeItem(WP_CHAVE_TRANCA); } catch (e) { /* expira sozinha */ } };
+async function wpTrancaObter(estrito) {
+  const limite = Date.now() + (estrito ? 0 : 2000);
+  for (;;) {
+    const r = wpTrancaTentar();
+    if (r === null) return { ok: !estrito, tem: false };
+    if (r === true) { await wpEspera(60); if (wpTrancaMinha()) return { ok: true, tem: true }; }
+    if (Date.now() >= limite) return { ok: !estrito, tem: false };
+    await wpEspera(150);
+  }
+}
+// Devolve o resultado de fn; com opcoes.estrito devolve { ocupadoOutroSeparador: true } se não se conseguir exclusão.
+function wpSerie(fn, opcoes) {
+  const estrito = !!(opcoes && opcoes.estrito);
+  const correr = async () => {
+    if (typeof navigator !== "undefined" && navigator.locks && navigator.locks.request) return navigator.locks.request("klaco-webpush", () => fn());
+    const t = await wpTrancaObter(estrito);
+    if (!t.ok) return { ocupadoOutroSeparador: true };
+    try { return await fn(); } finally { if (t.tem) wpTrancaLargar(); }
+  };
+  const p = wpCadeia.then(correr, correr);
+  wpCadeia = p.catch(() => {});
+  return p;
+}
+const wpEspera = (ms, valor) => new Promise(r => setTimeout(() => r(valor), ms));
+// Registo do Service Worker (já feito em index.html); não espera indefinidamente.
+async function wpRegisto() {
+  if (!wpSuportado()) return null;
+  try { return await Promise.race([navigator.serviceWorker.ready, wpEspera(5000, null)]); } catch (e) { return null; }
+}
+// Três resultados distintos: "ausente" (confirmado), "existe" ou "indisponivel" (não foi possível consultar).
+async function wpSubscricaoLocal() {
+  if (!wpSuportado()) return { estado: "ausente", sub: null, reg: null };
+  const reg = await wpRegisto();
+  if (!reg) return { estado: "indisponivel", sub: null, reg: null };
+  try {
+    const sub = await reg.pushManager.getSubscription();
+    return sub ? { estado: "existe", sub, reg } : { estado: "ausente", sub: null, reg };
+  } catch (e) { return { estado: "indisponivel", sub: null, reg }; }
+}
+// Cancela a subscrição deste navegador e confirma. NÃO usa a série (para usar dentro dela). aplica(dono) decide, com os
+// metadados actuais, se esta operação ainda se aplica. Os metadados só se apagam se eram desta subscrição (ou se não há
+// nenhuma). Devolve { ok, estado }: ok=true só com ausência confirmada.
+async function wpCancelarSemSerie(aplica, endpointEsperado) {
+  const dono = wpLerDono();
+  if (aplica && !aplica(dono)) return { ok: true, saltou: true, estado: "saltou" };
+  const c = await wpSubscricaoLocal();
+  if (c.estado === "indisponivel") return { ok: false, estado: c.estado };
+  if (c.estado === "existe") {
+    // Só se cancela a subscrição que se esperava (outra, criada entretanto, não se toca).
+    if (endpointEsperado !== undefined && c.sub.endpoint !== endpointEsperado) return { ok: true, saltou: true, estado: "saltou" };
+    let cancelou = false;
+    try { cancelou = (await c.sub.unsubscribe()) === true; } catch (e) { cancelou = false; }
+    if (!cancelou) return { ok: false, estado: "existe" };
+    const depois = await wpSubscricaoLocal();      // confirma que já não há subscrição
+    if (depois.estado !== "ausente") return { ok: false, estado: depois.estado };
+    const d2 = wpLerDono();
+    if (d2 && d2.endpoint === c.sub.endpoint) wpLimparDono();
+    return { ok: true, estado: "cancelada", endpoint: c.sub.endpoint };
+  }
+  if (dono) wpLimparDono();                          // sem subscrição: metadados órfãos
+  return { ok: true, estado: "ausente" };
+}
+// Cancelamento que pode correr atrasado (fim/mudança de sessão): na entrada fixa a época da sessão e o endpoint
+// registado; dentro da série só executa se a época e a subscrição continuarem a ser as mesmas e se aplica(dono) ainda
+// valer. Uma operação da sessão anterior nunca cancela a subscrição da conta seguinte.
+function wpCancelarSeguro({ aplica, pendenciaUid }) {
+  const epoca = wpEpoca;
+  const donoIni = wpLerDono();
+  if (pendenciaUid !== undefined && donoIni && donoIni.dispositivoId != null && aplica(donoIni)) wpPendAdd(donoIni.uid, donoIni.dispositivoId); // se não houver sessão para o desactivar no servidor, fica por fazer para essa conta
+  const endpoint = donoIni ? donoIni.endpoint : undefined;
+  return wpSerie(async () => {
+    if (epoca !== wpEpoca) return { ok: true, saltou: true, estado: "saltou" };
+    const d = wpLerDono();
+    if (endpoint !== undefined && (!d || d.endpoint !== endpoint || (donoIni && d.uid !== donoIni.uid))) return { ok: true, saltou: true, estado: "saltou" };
+    return wpCancelarSemSerie(aplica, endpoint);
+  });
+}
+// RPC com a identidade confirmada ANTES de executar (a sessão tem de ser a do utilizador esperado) e validação de
+// erro e de data.ok. rede=true: não houve resposta fiável (resultado incerto).
+async function wpRpc(nome, args, uidEsperado) {
+  const s = await sessaoAtual();
+  const uid = s && s.user && s.user.id;
+  if (!uid || (uidEsperado && uid !== uidEsperado)) return { ok: false, semSessao: true, rede: false, codigo: null };
+  let r;
+  try {
+    const { data, error } = await supabase.rpc(nome, args || {});
+    if (error) return { ok: false, rede: !error.code, codigo: error.code || null, uid };
+    r = data;
+  } catch (e) { return { ok: false, rede: true, codigo: null, uid }; }
+  const d = objetoOuNulo(r);
+  if (!d || d.ok !== true) return { ok: false, rede: !d, codigo: (d && d.codigo) || null, dados: d || null, uid };
+  return { ok: true, dados: d, uid };
+}
+// A resposta de klaco_notificacoes_consultar_preferencias traz vários canais: usa-se só o «web_push».
+function wpCanalWebPush(d) {
+  const ver = (x, nivel) => {
+    if (!x || typeof x !== "object" || nivel > 3) return null;
+    if (Array.isArray(x)) { for (const it of x) { const f = ver(it, nivel + 1); if (f) return f; } return null; }
+    if (x.canal === "web_push") return x;
+    if (x.web_push && typeof x.web_push === "object") return x.web_push;
+    for (const k of Object.keys(x)) { if (x[k] && typeof x[k] === "object") { const f = ver(x[k], nivel + 1); if (f) return f; } }
+    return null;
+  };
+  return ver(d, 0);
+}
+// As sete categorias, venham dentro de «categorias» (objecto ou JSON em texto) ou directamente no objecto do canal.
+// Só um valor === true conta como activa; o que falta conta como desactivada.
+function wpCategoriasDoCanal(c) {
+  if (!c || typeof c !== "object") return {};
+  let cat = c.categorias;
+  if (typeof cat === "string") { try { cat = JSON.parse(cat); } catch (e) { cat = null; } }
+  if (cat && typeof cat === "object" && !Array.isArray(cat)) return cat;
+  return Object.fromEntries(WP_CATEGORIAS.filter(([k]) => typeof c[k] === "boolean").map(([k]) => [k, c[k]]));
+}
+const wpCategoriasCompletas = (parcial) => Object.fromEntries(WP_CATEGORIAS.map(([k]) => [k, !!(parcial && parcial[k] === true)]));
+const wpIdDispositivo = (d) => (d && (d.id !== undefined ? d.id : d.dispositivo_id !== undefined ? d.dispositivo_id : null));
+const wpMesmoId = (a, b) => a != null && b != null && String(a) === String(b);
+// Antes de terminar a sessão: desactiva ESTE dispositivo no servidor (sem revogar as preferências) e cancela a
+// subscrição local, só se pertencer a esta conta. Com tempo limite para nunca bloquear a saída; o que ficar por fazer
+// executa-se depois, sempre com a verificação do dono, e a desactivação falhada fica registada para essa conta.
+async function wpAoSair(uid) {
+  wpEpoca++;                                  // activações/registos em curso desta conta abandonam-se
+  const desactivar = wpSerie(async () => {
+    const dono = wpLerDono();
+    if (uid && dono && dono.uid === uid && dono.dispositivoId != null) {
+      const r = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: dono.dispositivoId }, uid);
+      if (!r.ok) wpPendAdd(uid, dono.dispositivoId);
+    }
+  }).catch(() => {});
+  await Promise.race([desactivar, wpEspera(4000)]);
+  await Promise.race([wpCancelarSeguro({ aplica: d => !d || d.uid === uid }).catch(() => null), wpEspera(4000)]);
+}
+// Mudança de sessão detectada (onAuthStateChange). Sem sessão, ou com uma subscrição que pertence a outra conta, a
+// subscrição deste navegador é cancelada; uma subscrição já desta conta nunca se toca.
+function wpAoMudarSessao(uid) {
+  if (uid !== wpUidAtual) { wpUidAtual = uid; wpEpoca++; }
+  wpCancelarSeguro({ aplica: d => !uid || (!!d && d.uid !== uid), pendenciaUid: null }).catch(() => {});
+}
+// Reconcilia o estado local com o servidor (dentro da série): compensações por fazer, dispositivo desactivado
+// remotamente, permissão revogada, chave VAPID diferente ou subscrição inexistente. Devolve o estado «meu».
+async function wpReconciliar(uid, estado, bytes) {
+  return wpSerie(async () => {
+    const pend = wpPendLer(uid);
+    for (const id of pend) { const r = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: id }, uid); if (r.ok) wpPendRemover(uid, id); }
+    const pendIds = new Set(wpPendLer(uid));
+    const dono = wpLerDono();
+    const c = await wpSubscricaoLocal();
+    if (c.estado === "indisponivel") return { meu: false, indef: true, dispositivoId: null, pendente: false };
+    const lista = Array.isArray(estado && estado.dispositivos) ? estado.dispositivos : null;
+    const servidorFiavel = !!(lista && estado.disponivel === true);
+    const activosSrv = (lista || []).filter(d => d && d.activo !== false && !pendIds.has(String(wpIdDispositivo(d))));
+    const perm = wpSuportado() ? Notification.permission : "unsupported";
+    const meuDono = !!(dono && dono.uid === uid);
+    if (!meuDono) return { meu: false, indef: false, dispositivoId: null, pendente: false };
+    if (c.estado === "ausente") {
+      // metadados órfãos: se o servidor ainda tem este dispositivo activo, tenta desactivá-lo
+      if (dono.dispositivoId != null && activosSrv.some(d => wpMesmoId(wpIdDispositivo(d), dono.dispositivoId))) {
+        const r = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: dono.dispositivoId }, uid);
+        if (!r.ok) wpPendAdd(uid, dono.dispositivoId);
+      }
+      wpLimparDono();
+      return { meu: false, indef: false, dispositivoId: null, pendente: false };
+    }
+    if (c.sub.endpoint !== dono.endpoint) return { meu: false, indef: false, dispositivoId: null, pendente: false }; // não é a registada: nunca se reutiliza
+    const noServidor = dono.dispositivoId != null && activosSrv.some(d => wpMesmoId(wpIdDispositivo(d), dono.dispositivoId));
+    const chaveOk = wpChaveCompativel(c.sub, bytes);
+    const desactivadoNoServidor = servidorFiavel && dono.dispositivoId != null && !noServidor;
+    if (desactivadoNoServidor || perm !== "granted" || !chaveOk) {
+      if (noServidor) { const r = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: dono.dispositivoId }, uid); if (!r.ok) wpPendAdd(uid, dono.dispositivoId); }
+      await wpCancelarSemSerie(d => !!d && d.uid === uid && d.endpoint === c.sub.endpoint, c.sub.endpoint);
+      return { meu: false, indef: false, dispositivoId: null, pendente: false };
+    }
+    return { meu: true, indef: false, dispositivoId: dono.dispositivoId != null ? dono.dispositivoId : null, pendente: dono.dispositivoId == null };
+  });
+}
+
 // Pagamentos
 const pagConfigurar = async () => {
   const r = await chamarEdge("appypay-config-pagamentos", {});
@@ -945,11 +1190,13 @@ async function executarReinicioFinanceiro({ operacao, revisao, apagarObjectivos,
 // Reforço manual de um objectivo (RPC klaco_registar_reforco_objectivo). Só o servidor regista e confirma.
 // Resultado: { estado: "ok", jaAplicado } | "conflito" (KL001/KL002/revisão desactualizada) | "recusado" | "incerto" (sem resposta fiável).
 const eConflitoReforco = (txt) => /KL00[12]|desactualizad|revisao_/i.test(String(txt || ""));
-async function registarReforcoObjectivo({ operacao, objectivoId, valor, revisao, periodo }) {
+// categoriaOrigem: "necessidades" | "qualidade" | "investimento" (assinatura nova, 6 parâmetros). Sem categoria
+// (undefined) usa-se a assinatura antiga de 5 parâmetros, só para retomar operações pendentes da versão anterior.
+async function registarReforcoObjectivo({ operacao, objectivoId, valor, revisao, periodo, categoriaOrigem }) {
   try {
-    const { data, error } = await supabase.rpc("klaco_registar_reforco_objectivo", {
-      p_operacao: operacao, p_objectivo_id: objectivoId, p_valor: valor, p_revisao_esperada: revisao, p_periodo: periodo,
-    });
+    const args = { p_operacao: operacao, p_objectivo_id: objectivoId, p_valor: valor, p_revisao_esperada: revisao, p_periodo: periodo };
+    if (categoriaOrigem !== undefined) args.p_categoria_origem = categoriaOrigem;
+    const { data, error } = await supabase.rpc("klaco_registar_reforco_objectivo", args);
     if (error) {
       if (eConflitoReforco(error.code) || eConflitoReforco(error.message)) return { estado: "conflito" };
       return error.code ? { estado: "recusado", codigo: error.code } : { estado: "incerto" };
@@ -2380,7 +2627,320 @@ function GrupoConfig({ titulo, children }) {
   );
 }
 
-function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinicioOk = false, onReiniciar, onGuias, onToggleNotif, onBack, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste }) {
+// ── NOTIFICAÇÕES PUSH (secção das Definições) ────────────────────────────────
+// ctx: { uid, sessao() → { uid, sessao }, mesma(uid, sessao) → bool }: cada operação guarda o utilizador e a sessão com
+// que começou e só actua se continuarem a ser os mesmos (respostas atrasadas nunca afectam outra conta).
+function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
+  const [fase, setFase] = useState("a_carregar");      // a_carregar | ok | erro
+  const [estado, setEstado] = useState(null);          // resposta de klaco_web_push_consultar_estado
+  const [canal, setCanal] = useState(null);            // preferências do canal web_push (null = não foi possível ler)
+  const [categorias, setCategorias] = useState(() => wpCategoriasCompletas(null));
+  const [local, setLocal] = useState({ sub: false, dispositivoId: null, pendente: false, indef: false }); // subscrição deste navegador que pertence a esta conta
+  const [permissao, setPermissao] = useState(wpSuportado() ? Notification.permission : "unsupported");
+  const [ocupado, setOcupado] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const [dialogo, setDialogo] = useState(null);         // { tipo: "activar" | "dispositivo" | "global" | "este", dispositivo?, cats? }
+  // Ciclo de vida compatível com React.StrictMode: o efeito repõe true na montagem e põe false na limpeza.
+  const vivo = useRef(true);
+  const geracao = useRef(0);       // só a última leitura (desta montagem e sessão) altera o estado
+  const bloq = useRef(false);      // bloqueio síncrono: sem duplos cliques nem operações simultâneas
+  useEffect(() => { vivo.current = true; return () => { vivo.current = false; }; }, []);
+  const suportado = wpSuportado();
+  const chave = wpVapid();
+  const bytesChave = (() => { try { return chave ? wpChaveParaBytes(chave) : null; } catch (e) { return null; } })();
+
+  const carregar = async () => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid) return;
+    const ger = ++geracao.current;
+    const epoca = wpEpoca;
+    const vale = () => vivo.current && ger === geracao.current && ctx.mesma(uid, sessao) && epoca === wpEpoca;
+    const [e, pr] = await Promise.all([
+      wpRpc("klaco_web_push_consultar_estado", {}, uid),
+      wpRpc("klaco_notificacoes_consultar_preferencias", {}, uid),
+    ]);
+    if (!vale()) return;
+    if (!e.ok) { setFase("erro"); return; }
+    let rec;
+    try { rec = await wpReconciliar(uid, e.dados, bytesChave); } catch (er) { rec = { meu: false, indef: true, dispositivoId: null, pendente: false }; }
+    if (!vale()) return;
+    setEstado(e.dados);
+    setLocal({ sub: !!rec.meu, dispositivoId: rec.dispositivoId, pendente: !!rec.pendente, indef: !!rec.indef });
+    // Uma consulta falhada NÃO é «sem consentimento»: canal fica null e a activação fica bloqueada.
+    const c = pr.ok ? wpCanalWebPush(pr.dados) : null;
+    setCanal(pr.ok ? (c || {}) : null);
+    setCategorias(wpCategoriasCompletas(wpCategoriasDoCanal(c)));
+    setPermissao(suportado ? Notification.permission : "unsupported");
+    setFase("ok");
+    if (onDisponivel) onDisponivel(e.dados.disponivel === true);
+  };
+  useEffect(() => { carregar(); return () => { geracao.current++; }; /* eslint-disable-next-line */ }, [ctx.uid]);
+
+  const disponivel = !!(estado && estado.disponivel === true);
+  const dispositivos = Array.isArray(estado && estado.dispositivos) ? estado.dispositivos : [];
+  const activos = dispositivos.filter(d => d && d.activo !== false);
+  const versao = estado && estado.consentimento_versao != null ? String(estado.consentimento_versao) : null;
+  const prefsLidas = canal !== null;
+  const consentimentoValido = !!(canal && canal.activo === true && versao && String(canal.consentimento_versao) === versao);
+  const esteActivo = !!(local.sub && local.dispositivoId != null && activos.some(d => wpMesmoId(wpIdDispositivo(d), local.dispositivoId)));
+  const max = Number(estado && estado.max_dispositivos) || null;
+  const total = Number(estado && estado.total_dispositivos_activos);
+  const noLimite = !!(max && Number.isFinite(total) && total >= max && !esteActivo && !local.sub);
+  const temEscolhas = !!(canal && Object.keys(wpCategoriasDoCanal(canal)).length > 0);
+  // Bloqueio síncrono por referência (setOcupado só serve para mostrar o estado).
+  const pode = (op, fn) => async (...a) => {
+    if (bloq.current) return;
+    bloq.current = true; setMsg(null); setOcupado(op);
+    try { await fn(...a); } finally { bloq.current = false; if (vivo.current) setOcupado(null); }
+  };
+  const aviso = (m) => { if (vivo.current) setMsg(m); };
+
+  // Activar neste dispositivo. A permissão do navegador pede-se aqui, dentro do toque em «Activar».
+  const activar = pode("activar", async (cats) => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid) return;
+    setDialogo(null);
+    const epoca = wpEpoca;
+    const valida = () => ctx.mesma(uid, sessao) && epoca === wpEpoca;   // a sessão é a mesma que iniciou a operação
+    try {
+      if (!suportado) return aviso({ tipo: "erro", texto: "Este navegador não suporta notificações Push." });
+      if (!bytesChave) return aviso({ tipo: "erro", texto: "As notificações Push não estão disponíveis neste momento." });
+      if (!versao) return aviso({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." });
+      if (!prefsLidas) return aviso({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." });
+      let perm = Notification.permission;
+      if (perm === "default") { try { perm = await Notification.requestPermission(); } catch (e) { perm = "denied"; } }
+      if (vivo.current) setPermissao(perm);
+      if (!valida()) return;
+      if (perm !== "granted") return aviso({ tipo: "erro", texto: "Sem permissão do navegador não podemos enviar notificações. Podes permitir nas definições do site." });
+      const resultado = await wpSerie(async () => {
+        if (!valida()) return { fim: true };
+        // 1. Estado real deste navegador (nunca se assume).
+        let c = await wpSubscricaoLocal();
+        if (c.estado === "indisponivel" || !c.reg) return { erro: "Não foi possível preparar as notificações neste navegador." };
+        let dono = wpLerDono();
+        let sub = null;
+        if (c.estado === "existe") {
+          const nossa = !!(dono && dono.uid === uid && dono.endpoint === c.sub.endpoint && wpChaveCompativel(c.sub, bytesChave));
+          if (nossa) sub = c.sub;                                       // só se reutiliza a subscrição com dono conhecido (esta conta)
+          else {                                                        // sem dono, de outra conta ou com outra chave: cancela-se ANTES de criar outra
+            if (dono && dono.uid !== uid && dono.dispositivoId != null) wpPendAdd(dono.uid, dono.dispositivoId);
+            if (dono && dono.uid === uid && dono.dispositivoId != null) wpPendAdd(uid, dono.dispositivoId);
+            const x = await wpCancelarSemSerie(null, c.sub.endpoint);
+            if (!x.ok) return { erro: "Não foi possível preparar as notificações neste navegador. Tenta de novo." };
+            dono = null;
+          }
+        } else if (dono) {                                              // ausente confirmado: metadados órfãos
+          if (dono.dispositivoId != null) wpPendAdd(dono.uid, dono.dispositivoId);
+          wpLimparDono(); dono = null;
+        }
+        // 2. Criar a subscrição (se não houver uma nossa).
+        let criada = false;
+        if (!sub) {
+          try { sub = await c.reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytesChave }); criada = true; }
+          catch (e) { return { erro: "Não foi possível activar as notificações Push neste navegador." }; }
+        }
+        const descartar = async () => { await wpCancelarSemSerie(null, sub.endpoint); };   // cancela (e confirma) a subscrição criada/pendente; só apaga metadados dela
+        if (!valida()) { if (criada) await descartar(); return { fim: true }; }
+        const j = sub.toJSON(); const keys = (j && j.keys) || {};
+        // Metadados gravados ANTES do registo: se o resultado ficar incerto, a mesma subscrição é reutilizada (idempotente).
+        const idAnterior = dono && dono.endpoint === sub.endpoint ? dono.dispositivoId : null;
+        if (!wpGravarDono({ uid, endpoint: sub.endpoint, dispositivoId: idAnterior, pendente: idAnterior == null })) { if (criada) await sub.unsubscribe().catch(() => {}); return { erro: "Não foi possível guardar os dados deste dispositivo. Tenta de novo." }; }
+        // 3. Consentimento: só se grava se ainda não for válido ou se as categorias mudaram.
+        const antes = wpCategoriasCompletas(wpCategoriasDoCanal(canal));
+        const mudou = WP_CATEGORIAS.some(([k]) => !!cats[k] !== antes[k]);
+        if (!consentimentoValido || mudou) {
+          const g = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: wpCategoriasCompletas(cats), p_consentimento: true, p_consentimento_versao: versao }, uid);
+          if (!g.ok) { if (criada) await descartar(); return g.rede ? { erro: "Não foi possível guardar o teu consentimento. Verifica a ligação e tenta de novo." } : { erro: "Não foi possível guardar o teu consentimento. Tenta de novo." }; }
+          if (!valida()) { if (criada) await descartar(); return { fim: true }; }
+        }
+        // 4. Registo do dispositivo no servidor.
+        const r = await wpRpc("klaco_web_push_registar_dispositivo", { p_endpoint: sub.endpoint, p_p256dh: keys.p256dh, p_auth: keys.auth }, uid);
+        if (r.ok && r.dados.dispositivo_id != null) {
+          wpGravarDono({ uid, endpoint: sub.endpoint, dispositivoId: r.dados.dispositivo_id });
+          if (!valida()) {                                              // registo confirmado mas a activação não pode concluir-se: compensa enquanto a sessão existe
+            const dd = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: r.dados.dispositivo_id }, uid);
+            if (!dd.ok) wpPendAdd(uid, r.dados.dispositivo_id);
+            await wpCancelarSemSerie(d => !!d && d.uid === uid && d.endpoint === sub.endpoint, sub.endpoint);
+            return { fim: true };
+          }
+          return { ok: true };
+        }
+        if (r.rede || (r.ok && r.dados.dispositivo_id == null)) {      // resultado incerto: mantém-se a subscrição e os metadados para repetir a mesma operação
+          return { erro: "Não conseguimos confirmar o registo deste dispositivo. Verifica a ligação e tenta de novo: não será registado duas vezes." };
+        }
+        await descartar();                                              // recusa definitiva
+        const lim = r.codigo && /limite/i.test(String(r.codigo));
+        return { erro: lim ? "Atingiste o número máximo de dispositivos. Desactiva um para activar este." : "Não foi possível registar este dispositivo. Tenta de novo." };
+      }, { estrito: true });
+      if (resultado && resultado.ocupadoOutroSeparador) return aviso({ tipo: "erro", texto: "Há outra operação de notificações em curso noutro separador. Aguarda um momento e tenta de novo." });
+      if (!resultado || resultado.fim || !valida()) return;
+      if (resultado.erro) return aviso({ tipo: "erro", texto: resultado.erro });
+      aviso({ tipo: "ok", texto: "Notificações Push activadas neste dispositivo." });
+      if (vivo.current) await carregar();
+    } catch (e) {
+      if (valida()) aviso({ tipo: "erro", texto: "Não foi possível activar as notificações Push. Tenta de novo." });
+    }
+  });
+
+  // Desactivar um dispositivo (este ou outro). Só mexe na subscrição local se o servidor confirmar e se a subscrição
+  // local for a do dispositivo desactivado.
+  const desactivar = pode("dispositivo", async (d) => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid) return;
+    setDialogo(null);
+    const epoca = wpEpoca;
+    const valida = () => ctx.mesma(uid, sessao) && epoca === wpEpoca;
+    const id = d ? wpIdDispositivo(d) : local.dispositivoId;
+    const res = await wpSerie(async () => {
+      if (!valida()) return { fim: true };
+      if (id != null) {
+        const r = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: id }, uid);
+        if (!r.ok) return { erro: "Não foi possível desactivar o dispositivo. Tenta de novo." };
+      }
+      const dono = wpLerDono();
+      const eEste = dono && dono.uid === uid && (id == null ? !d : wpMesmoId(dono.dispositivoId, id));
+      if (eEste) {
+        const x = await wpCancelarSemSerie(dd => !!dd && dd.uid === uid, dono.endpoint);
+        if (!x.ok) return { erro: "O dispositivo foi desactivado, mas não foi possível cancelar a subscrição deste navegador. Tenta de novo." };
+      }
+      return { ok: true };
+    });
+    if (!res || res.fim || !valida()) return;
+    if (res.erro) { aviso({ tipo: "erro", texto: res.erro }); if (vivo.current) await carregar(); return; }
+    aviso({ tipo: "ok", texto: "Dispositivo desactivado." });
+    if (vivo.current) await carregar();
+  });
+
+  // Desactivar todas as notificações Push (revoga o consentimento do canal; os outros canais não mudam).
+  const revogar = pode("global", async () => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid) return;
+    setDialogo(null);
+    const epoca = wpEpoca;
+    const valida = () => ctx.mesma(uid, sessao) && epoca === wpEpoca;
+    const res = await wpSerie(async () => {
+      if (!valida()) return { fim: true };
+      const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: false, p_categorias: {}, p_consentimento: false, p_consentimento_versao: null }, uid);
+      if (!r.ok) return { erro: "Não foi possível desactivar as notificações Push. Tenta de novo." };
+      const dRev = wpLerDono();
+      const x = await wpCancelarSemSerie(dd => !dd || dd.uid === uid, dRev ? dRev.endpoint : undefined);
+      return x.ok ? { ok: true } : { parcial: true };
+    });
+    if (!res || res.fim || !valida()) return;
+    if (res.erro) return aviso({ tipo: "erro", texto: res.erro });
+    aviso(res.ok ? { tipo: "ok", texto: "Notificações Push desactivadas." } : { tipo: "erro", texto: "As notificações Push foram desactivadas, mas não foi possível cancelar a subscrição deste navegador." });
+    if (vivo.current) await carregar();
+  });
+
+  // Categoria: grava todas as categorias, preservando as outras escolhas; só com o consentimento válido.
+  const alterarCategoria = pode("categoria", async (k) => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid || !consentimentoValido) return;
+    const novas = { ...categorias, [k]: !categorias[k] };
+    setCategorias(novas);
+    const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: novas, p_consentimento: true, p_consentimento_versao: versao }, uid);
+    if (!vivo.current || !ctx.mesma(uid, sessao)) return;
+    if (!r.ok) { setCategorias(categorias); setMsg({ tipo: "erro", texto: "Não foi possível guardar a tua escolha. Tenta de novo." }); return; }
+    setCanal(prev => ({ ...(prev || {}), activo: true, categorias: novas }));
+  });
+
+  const iosPorInstalar = wpEIos() && !wpInstalada();
+  const permissaoTxt = permissao === "granted" ? "Permitidas" : permissao === "denied" ? "Bloqueadas no navegador" : permissao === "default" ? "Ainda por pedir" : "Não suportadas";
+  const podeActivar = fase === "ok" && disponivel && suportado && !!chave && !iosPorInstalar;
+  const algoParaGerir = fase === "ok" && (consentimentoValido || activos.length > 0 || (canal && canal.activo === true));
+  const caixa = (txt, cor = "#BDB3A0") => <div style={{ padding: "12px 14px", fontSize: "0.82em", lineHeight: 1.5, color: cor, borderBottom: "1px solid #1A1A1A" }}>{txt}</div>;
+  const rotuloDisp = (d) => {
+    const nome = [d.nome, d.rotulo, d.dispositivo, d.etiqueta].find(x => typeof x === "string" && x.trim());
+    return nome || "Dispositivo";
+  };
+  const subDisp = (d) => {
+    const eEste = local.dispositivoId != null && String(wpIdDispositivo(d)) === String(local.dispositivoId);
+    const dt = [d.criado_em, d.registado_em, d.activado_em].find(x => typeof x === "string");
+    let t = eEste ? "Este dispositivo" : "Outro dispositivo";
+    if (dt) { try { t += ` · registado em ${fmtDataLuandaCurta(dt)}`; } catch (e) {} }
+    return t;
+  };
+
+  return (
+    <GrupoConfig titulo="NOTIFICAÇÕES PUSH">
+      {fase === "a_carregar" && caixa("A verificar as notificações Push…")}
+      {fase === "erro" && (
+        <>
+          {caixa("Não foi possível ver o estado das notificações Push. Verifica a ligação e tenta de novo.", "#EF4444")}
+          <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={() => { setFase("a_carregar"); carregar(); }} ultimo />
+        </>
+      )}
+      {fase === "ok" && !disponivel && caixa("As notificações Push ainda não estão disponíveis. As notificações dentro da Klaco continuam a funcionar.")}
+      {fase === "ok" && disponivel && !suportado && !iosPorInstalar && caixa("Este navegador não suporta notificações Push. As notificações dentro da Klaco continuam a funcionar.")}
+      {fase === "ok" && disponivel && iosPorInstalar && caixa("No iPhone ou iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e volta aqui para activar.")}
+      {fase === "ok" && disponivel && suportado && !iosPorInstalar && !chave && caixa("As notificações Push não estão disponíveis neste momento.")}
+      {fase === "ok" && !prefsLidas && (
+        <>
+          {caixa("Não foi possível ler as tuas preferências de notificações Push. Verifica a ligação e tenta de novo.", "#EF4444")}
+          <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={() => { setFase("a_carregar"); carregar(); }} />
+        </>
+      )}
+      {fase === "ok" && local.indef && caixa("Não foi possível verificar as notificações neste navegador.", "#EF4444")}
+      {podeActivar && !local.indef && (
+        <LinhaConfig icone="phone" tipo="toggle" titulo="Neste dispositivo" ativo={esteActivo}
+          sub={ocupado === "activar" ? "A activar…" : esteActivo ? "Activas" : noLimite ? `Limite de ${max} dispositivos atingido` : "Desactivadas"}
+          onToggle={() => {
+            if (bloq.current) return;
+            if (esteActivo) { setDialogo({ tipo: "este" }); return; }
+            if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
+            if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Desactiva um para activar este.` }); return; }
+            // Preferências já guardadas (mesmo com tudo desactivado) mantêm-se; só na primeira activação se propõem as predefinidas.
+            setDialogo({ tipo: "activar", cats: temEscolhas ? categorias : { ...wpCategoriasCompletas(null), lembretes: true, alertas_financeiros: true, objectivos: true, subscricoes: true, pagamentos: true, convites: true } });
+          }} />
+      )}
+      {fase === "ok" && suportado && caixa(`Permissão do navegador: ${permissaoTxt}.${permissao === "denied" ? " Para voltar a activar, permite as notificações da Klaco nas definições do site." : ""}`)}
+      {msg && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
+      {fase === "ok" && prefsLidas && consentimentoValido && WP_CATEGORIAS.map(([k, rot, sub]) => (
+        <LinhaConfig key={k} icone="bell" tipo="toggle" titulo={rot} sub={sub} ativo={!!categorias[k]} onToggle={() => alterarCategoria(k)} />
+      ))}
+      {fase === "ok" && activos.map((d, i) => (
+        <LinhaConfig key={String(wpIdDispositivo(d)) + i} icone="phone" titulo={rotuloDisp(d)} sub={subDisp(d)} onClick={() => !bloq.current && setDialogo({ tipo: "dispositivo", dispositivo: d })} />
+      ))}
+      {fase === "ok" && algoParaGerir && (
+        <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar todas as notificações Push" sub="Em todos os teus dispositivos" onClick={() => !bloq.current && setDialogo({ tipo: "global" })} ultimo={!(onGuia && disponivel)} />
+      )}
+      {fase === "ok" && disponivel && onGuia && (
+        <LinhaConfig icone="bulb" titulo="Como activar as notificações Push" sub="Passo a passo" onClick={onGuia} ultimo />
+      )}
+
+      {dialogo && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 200, animation: "slideUp 0.25s ease" }}>
+          <div style={{ width: "100%", maxWidth: 480, maxHeight: "90vh", overflowY: "auto", background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "28px 24px 40px" }}>
+            {dialogo.tipo === "activar" && (
+              <>
+                <div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Activar notificações Push</div>
+                <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.6, marginBottom: 14 }}>
+                  Vais receber avisos neste dispositivo, só das categorias que escolheres. Não mostram valores nem dados financeiros: ao tocar, abres a Klaco e vês os detalhes lá dentro. Podes desactivar quando quiseres.
+                </p>
+                {WP_CATEGORIAS.map(([k, rot, sub]) => (
+                  <button key={k} onClick={() => setDialogo(prev => ({ ...prev, cats: { ...prev.cats, [k]: !prev.cats[k] } }))} aria-pressed={!!dialogo.cats[k]}
+                    style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: dialogo.cats[k] ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${dialogo.cats[k] ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 12, padding: "10px 12px", marginBottom: 8, cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
+                    <div style={{ width: 22, height: 22, borderRadius: 7, border: `2px solid ${dialogo.cats[k] ? "#F59E0B" : "#3A3A3A"}`, background: dialogo.cats[k] ? "#F59E0B" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                      {dialogo.cats[k] && <Icone nome="check" size={12} color="#000" sw={3.2} />}
+                    </div>
+                    <div><div style={{ fontSize: "0.9em", fontWeight: 700, color: "#E8E0D0" }}>{rot}</div><div style={{ fontSize: "0.76em", color: "#8A8070", marginTop: 1 }}>{sub}</div></div>
+                  </button>
+                ))}
+                <button onClick={() => activar(dialogo.cats)} style={{ width: "100%", background: "#F59E0B", border: "none", borderRadius: 14, padding: "15px", color: "#1A1203", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", margin: "8px 0 10px" }}>Activar e permitir</button>
+              </>
+            )}
+            {dialogo.tipo === "este" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar neste dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações Push neste dispositivo. As escolhas das categorias ficam guardadas.</p><button onClick={() => desactivar(null)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
+            {dialogo.tipo === "dispositivo" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar este dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>{rotuloDisp(dialogo.dispositivo)} deixa de receber notificações Push. Os outros dispositivos não mudam.</p><button onClick={() => desactivar(dialogo.dispositivo)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
+            {dialogo.tipo === "global" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar todas as notificações Push?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Retiras o teu consentimento e deixas de receber Push em todos os dispositivos. As notificações dentro da Klaco continuam a funcionar.</p><button onClick={() => revogar()} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar tudo</button></>)}
+            <button onClick={() => setDialogo(null)} style={{ width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit" }}>Cancelar</button>
+          </div>
+        </div>
+      )}
+    </GrupoConfig>
+  );
+}
+
+function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinicioOk = false, onReiniciar, onGuias, onToggleNotif, onBack, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste, pushCtx, onPushDisponivel, onGuiaPush }) {
   const [mostrarSuporte, setMostrarSuporte] = useState(false);
   const [confirmarLogout, setConfirmarLogout] = useState(false);
   const [docLegal, setDocLegal] = useState(null);
@@ -2443,6 +3003,8 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
           <LinhaConfig icone="bell" tipo="toggle" titulo="Lembrete diário" sub="Saber quanto podes gastar hoje" ativo={state.notifLembrete} onToggle={() => onToggleNotif("notifLembrete")} />
           <LinhaConfig icone="megaphone" tipo="toggle" titulo="Novidades e promoções" sub="Ofertas e atualizações da Klaco" ativo={state.notifNovidades} onToggle={() => onToggleNotif("notifNovidades")} ultimo />
         </GrupoConfig>
+
+        {pushCtx && <NotificacoesPushSecao ctx={pushCtx} onDisponivel={onPushDisponivel} onGuia={onGuiaPush} />}
 
         <GrupoConfig titulo="O TEU DINHEIRO">
           <LinhaConfig icone="list" titulo="Todas as despesas" sub="Ver, editar ou apagar" onClick={onVerDespesas} />
@@ -2669,9 +3231,33 @@ function lerOpsReforco(uid) {
   const limite = Date.now() - 30 * 86400000;
   return Object.fromEntries(Object.entries(ops).filter(([, o]) => o && typeof o.operacao === "string" && Number(o.criadoEm) > limite));
 }
+// Devolve true só se a operação ficou realmente guardada em localStorage (confirmada por leitura): sem isso o UUID não
+// seria recuperável depois de actualizar a página e o reforço não pode ser enviado.
 function gravarOpsReforco(uid, ops) {
   opsReforcoMemoria[uid] = ops;
-  try { localStorage.setItem(chaveOpsReforco(uid), JSON.stringify(ops)); } catch (e) { /* fica em memória */ }
+  try {
+    const txt = JSON.stringify(ops);
+    localStorage.setItem(chaveOpsReforco(uid), txt);
+    return localStorage.getItem(chaveOpsReforco(uid)) === txt;
+  } catch (e) { return false; }
+}
+// Operações pendentes. Versão nova: { operacao, criadoEm, objectivoId, valor, periodo, categoria }. Versão anterior (sem
+// «categoria»): só { operacao, criadoEm }, com a chave «uid|objectivo|valor|periodo»; retoma-se com a assinatura antiga e
+// nunca se lhe atribui categoria.
+function pendentesReforco(ops, uid, objectivos) {
+  const lista = [];
+  Object.entries(ops).forEach(([chave, op]) => {
+    if (op && typeof op.categoria === "string" && IDS_CATS.includes(op.categoria) && op.objectivoId !== undefined && Number.isFinite(Number(op.valor)) && typeof op.periodo === "string") {
+      lista.push({ chave, op, legado: false, p: { objectivoId: op.objectivoId, valor: Number(op.valor), periodo: op.periodo, categoria: op.categoria } });
+    } else if (op && op.categoria === undefined && chave.startsWith(`${uid}|`)) {
+      const partes = chave.slice(uid.length + 1).split("|");
+      if (partes.length < 3) return;
+      const periodo = partes[partes.length - 1], valor = Number(partes[partes.length - 2]), idTxt = partes.slice(0, -2).join("|");
+      const obj = (objectivos || []).find(g => g && String(g.id) === idTxt);
+      if (obj && Number.isFinite(valor) && valor > 0) lista.push({ chave, op, legado: true, p: { objectivoId: obj.id, valor, periodo, categoria: null } });
+    }
+  });
+  return lista.sort((a, b) => Number(a.op.criadoEm) - Number(b.op.criadoEm));
 }
 const novoUuid = () => (typeof crypto !== "undefined" && crypto.randomUUID)
   ? crypto.randomUUID()
@@ -3036,16 +3622,18 @@ const GUIAS = [
   },
   {
     // Só se abre à mão (Guias nas Definições): não interrompe ninguém ao entrar nos objectivos.
-    id: "objectivos", versao: 1, funcionalidade: "objectivos", ecra: "goals", requer: null, semAuto: true,
+    id: "objectivos", versao: 2, funcionalidade: "objectivos", ecra: "goals", requer: null, semAuto: true,
     titulo: "Os teus objectivos",
     descricao: "Reserva mensal, valor acumulado e reforço adicional.",
     passos: [
       { titulo: "Reserva mensal",
-        texto: "É o valor que separas todos os meses para o objectivo. Sai logo do dinheiro disponível da categoria, mesmo que ainda não o tenhas posto de parte." },
+        texto: "É o valor que separas todos os meses para o objectivo. Sai logo do dinheiro disponível da categoria do objectivo, mesmo que ainda não o tenhas posto de parte, e fica sempre nessa categoria." },
       { titulo: "Reforço adicional",
-        texto: "É um valor extra que registas à mão, além da reserva mensal. Também sai do dinheiro disponível da categoria, no período em que o registas, e só conta uma vez." },
+        texto: "É um valor extra que registas à mão, além da reserva mensal. Sai do dinheiro disponível no período em que o registas e só conta uma vez." },
+      { titulo: "De que categoria sai",
+        texto: "Ao registar um reforço, escolhes de que categoria pretendes retirar o valor: Necessidades, Qualidade de Vida ou Investimento. Aparece escolhida a categoria do objectivo, mas podes mudar. Vês o dinheiro disponível de cada categoria antes de guardar. O reforço sai só da categoria que escolheres; a reserva mensal fica na categoria do objectivo." },
       { titulo: "Valor acumulado",
-        texto: "É o que já juntaste para o objectivo. Só o valor acumulado faz subir o progresso: a reserva mensal sozinha não conta, e cada reforço soma ao acumulado." },
+        texto: "É o que já juntaste para o objectivo. Só o valor acumulado faz subir o progresso: a reserva mensal sozinha não conta, e cada reforço soma ao acumulado, seja qual for a categoria de onde saiu." },
       { titulo: "O que podes gastar",
         texto: "O dinheiro disponível da categoria já tem descontadas todas as reservas mensais e todos os reforços. O Investimento continua fora do valor que podes gastar hoje." },
     ],
@@ -3103,6 +3691,28 @@ const GUIAS = [
     ],
   },
   {
+    // Só se abre à mão (Definições → Notificações Push, ou Guias): disponível quando o servidor tem o Web Push disponível.
+    id: "notificacoes-push", versao: 1, funcionalidade: "notificacoes-push", ecra: "settings", requer: "web-push", semAuto: true,
+    titulo: "Como activar as notificações Push",
+    descricao: "Activar, escolher o que recebes e gerir os teus dispositivos.",
+    passos: [
+      { titulo: "Activar neste dispositivo",
+        texto: "Em Definições, na secção Notificações Push, liga «Neste dispositivo» e confirma. A Klaco só pede permissão ao navegador depois de tu tocares para activar." },
+      { titulo: "Permissões do navegador",
+        texto: "Se carregares em «Bloquear» ou «Não permitir», o navegador deixa de perguntar. Para voltar a activar, abre as definições do site no navegador e permite as notificações da Klaco." },
+      { titulo: "Escolhe o que recebes",
+        texto: "Depois de activar, liga ou desliga cada categoria: lembretes, alertas, objectivos, subscrição, pagamentos, convites e novidades. A escolha vale para todos os teus dispositivos." },
+      { titulo: "Os teus dispositivos",
+        texto: "Vês os dispositivos registados e podes desactivar qualquer um. Há um número máximo de dispositivos; se chegares ao limite, desactiva um para activar outro." },
+      { titulo: "No iPhone",
+        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e activa as notificações." },
+      { titulo: "Privacidade",
+        texto: "As notificações Push não mostram valores nem dados financeiros: só avisam que tens algo novo. Ao tocar, abres a Klaco e vês os detalhes dentro da app, com a tua conta." },
+      { titulo: "Desactivar",
+        texto: "Podes desactivar só este dispositivo ou todas as notificações Push de uma vez. As notificações dentro da Klaco (o sino) continuam a funcionar." },
+    ],
+  },
+  {
     id: "administracao", versao: 3, funcionalidade: "administracao", ecra: "admin", requer: "admin",
     titulo: "Guia do painel de administração",
     descricao: "Condições, pagamentos, convites e limites do painel.",
@@ -3123,11 +3733,12 @@ const GUIAS = [
 // (modo bai_paga), convites (programa disponível) e administração (is_admin confirmado).
 // Também conforme a condição oficial do utilizador: administradores não vêem o guia de pagamento (não pagam) e quem «requer
 // verificação» não vê o dos convites.
-const guiasDisponiveis = ({ reinicioOk, pagamentosOk, convitesOk, admin, condicao }) => GUIAS.filter(g => !g.requer
+const guiasDisponiveis = ({ reinicioOk, pagamentosOk, convitesOk, admin, condicao, webPushOk }) => GUIAS.filter(g => !g.requer
   || (g.requer === "reinicio" && !!reinicioOk)
   || (g.requer === "pagamentos" && !!pagamentosOk && !admin && condicao !== "administrador")
   || (g.requer === "convites" && !!convitesOk && condicao !== "requer_verificacao")
-  || (g.requer === "admin" && !!admin));
+  || (g.requer === "admin" && !!admin)
+  || (g.requer === "web-push" && !!webPushOk));
 // Ordem nas Definições: acesso terminado → pagamento primeiro; acesso por recompensa → convites primeiro.
 const ordenarGuias = (lista, condicao) => {
   const prio = (g) => (["trial_terminado", "acesso_expirado", "trial_activo", "subscricao_activa"].includes(condicao) && g.id === "pagamento-referencia") ? 0
@@ -3452,6 +4063,8 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
   const [valorAddDisplay, setValorAddDisplay] = useState("");
   const [aEnviarReforco, setAEnviarReforco] = useState(false);
   const [erroReforco, setErroReforco] = useState(null);
+  const [reforcoInfo, setReforcoInfo] = useState(false);   // a mensagem é informativa (ex.: reforço anterior resolvido), não um erro
+  const [catOrigem, setCatOrigem] = useState(null);        // categoria de onde sai o reforço (inicia na do objectivo)
   const [editandoId, setEditandoId] = useState(null);    // objetivo em edição (null = criar novo)
   const [acumulacaoAuto, setAcumulacaoAuto] = useState(false); // acumula a poupança mensal sozinho
   const [acumuladoEdit, setAcumuladoEdit] = useState("");
@@ -3521,6 +4134,15 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
               // Saldo da categoria: o do dashboard (todas as reservas mensais e reforços dos objectivos da categoria).
               const dispCat = fin.cats[obj.categoria] ? fin.cats[obj.categoria].disponivel : 0;
               const reforcoObj = numSeguro(fin.reforcosObjectivo[obj.id]);
+              // Reforços adicionais deste objectivo no período, por categoria de origem (a reserva mensal fica na categoria do objectivo).
+              const reforcosPorCat = {};
+              if (!fin.aguardaPrimeiroPagamento) movimentosReforcoPeriodo(state).forEach(m => {
+                const idMov = m.objectivo_id !== undefined ? m.objectivo_id : (m.objetivo_id !== undefined ? m.objetivo_id : m.objectivoId);
+                if (idMov !== undefined && idMov !== null && String(idMov) === String(obj.id)) reforcosPorCat[m.categoria] = (reforcosPorCat[m.categoria] || 0) + m.valor;
+              });
+              const catsReforco = CATS.filter(c => numSeguro(reforcosPorCat[c.id]) > 0);
+              const origensDiferentes = catsReforco.length > 1 || catsReforco.some(c => c.id !== obj.categoria);
+              const catSel = IDS_CATS.includes(catOrigem) ? catOrigem : obj.categoria;
               const pctConcluido = Math.min(100, (obj.acumulado / obj.valorAlvo) * 100);
               const mesesRestantes = obj.poupancaMensal > 0
                 ? Math.ceil((obj.valorAlvo - obj.acumulado) / obj.poupancaMensal)
@@ -3566,7 +4188,7 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                   {/* Monthly impact */}
                   <div style={{ background: "#0A0A0A", borderRadius: 10, padding: "10px 12px" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75em" }}>
-                      <span style={{ color: "#8A8070" }}>Poupança mensal para objectivo</span>
+                      <span style={{ color: "#8A8070" }}>Reserva mensal · {cat?.label}</span>
                       <span style={{ color: "#F59E0B", fontWeight: 700 }}>-{fmtKz(obj.poupancaMensal)}</span>
                     </div>
                     {reforcoObj > 0 && (
@@ -3575,6 +4197,12 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                         <span style={{ color: "#F59E0B", fontWeight: 700 }}>-{fmtKz(reforcoObj)}</span>
                       </div>
                     )}
+                    {reforcoObj > 0 && origensDiferentes && catsReforco.map(c => (
+                      <div key={c.id} style={{ display: "flex", justifyContent: "space-between", fontSize: "0.72em", marginTop: 4, paddingLeft: 10 }}>
+                        <span style={{ color: "#8A8070" }}>de {c.label}</span>
+                        <span style={{ color: c.color, fontWeight: 700 }}>-{fmtKz(reforcosPorCat[c.id])}</span>
+                      </div>
+                    ))}
                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75em", marginTop: 6 }}>
                       <span style={{ color: "#8A8070" }}>Disponível restante em {cat?.label}</span>
                       <span style={{ fontWeight: 700, color: dispCat >= 0 ? "#22C55E" : "#EF4444" }}>{fmtKz(Math.max(0, dispCat))}</span>
@@ -3590,34 +4218,53 @@ function GoalsScreen({ state, onBack, onSaveGoal, onDeleteGoal, onAddToGoal, onU
                           autoFocus
                           inputMode="numeric"
                           value={valorAddDisplay}
+                          disabled={aEnviarReforco}
                           onChange={(e) => handleNumInput(e.target.value, setValorAdd, setValorAddDisplay)}
                           placeholder="Quanto puseste de parte?"
-                          style={{ flex: 1, background: "#0A0A0A", border: "1px solid #2A2A2A", borderRadius: 10, padding: "10px 12px", color: "#DDD", fontSize: "0.85em", fontFamily: "inherit" }}
+                          style={{ flex: 1, minWidth: 0, background: "#0A0A0A", border: "1px solid #2A2A2A", borderRadius: 10, padding: "10px 12px", color: "#DDD", fontSize: "0.85em", fontFamily: "inherit" }}
                         />
                         <button
                           disabled={!valorAdd || aEnviarReforco}
                           onClick={async () => {
                             if (aEnviarReforco) return;
-                            setAEnviarReforco(true); setErroReforco(null);
-                            const r = await onAddToGoal(obj.id, parseInt(valorAdd));
+                            setAEnviarReforco(true); setErroReforco(null); setReforcoInfo(false);
+                            const r = await onAddToGoal(obj.id, parseInt(valorAdd), catSel);
                             setAEnviarReforco(false);
                             if (r && r.duplicado) return;
-                            if (r && r.ok) { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); }
-                            else setErroReforco((r && r.mensagem) || "Não foi possível registar o reforço.");
+                            if (r && r.ok) { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); setCatOrigem(null); }
+                            else { setErroReforco((r && r.mensagem) || "Não foi possível registar o reforço."); setReforcoInfo(!!(r && r.info)); }
                           }}
                           style={{ background: cat?.color, border: "none", borderRadius: 10, padding: "10px 14px", color: "#000", fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit", opacity: valorAdd && !aEnviarReforco ? 1 : 0.4 }}>
                           {aEnviarReforco ? "A guardar…" : "Guardar"}
                         </button>
                         <button
                           disabled={aEnviarReforco}
-                          onClick={() => { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); setErroReforco(null); }}
+                          onClick={() => { setAddandoId(null); setValorAdd(""); setValorAddDisplay(""); setErroReforco(null); setReforcoInfo(false); setCatOrigem(null); }}
                           style={{ background: "transparent", border: "1px solid #222", borderRadius: 10, padding: "10px 12px", color: "#8A8070", cursor: "pointer", fontFamily: "inherit", fontSize: "0.82em" }}><Icone nome="x" size={20} /></button>
                       </div>
-                      {erroReforco && <div role="alert" style={{ fontSize: "0.78em", color: "#EF4444", marginTop: 6, lineHeight: 1.4 }}>{erroReforco}</div>}
+                      <div style={{ marginTop: 10 }}>
+                        <div style={{ fontSize: "0.76em", color: "#A09880", fontWeight: 600, marginBottom: 6 }}>De que categoria pretendes retirar o valor?</div>
+                        <div role="radiogroup" aria-label="Categoria de origem do reforço" style={{ display: "flex", gap: 6 }}>
+                          {CATS.map(c => {
+                            const sel = catSel === c.id;
+                            const dispC = fin.cats[c.id] ? fin.cats[c.id].disponivel : 0;
+                            return (
+                              <button key={c.id} type="button" role="radio" aria-checked={sel} disabled={aEnviarReforco}
+                                onClick={() => setCatOrigem(c.id)}
+                                style={{ flex: "1 1 0", minWidth: 0, background: sel ? `${c.color}20` : "#0A0A0A", border: `1px solid ${sel ? c.color : "#2A2A2A"}`, borderRadius: 10, padding: "8px 4px", cursor: aEnviarReforco ? "default" : "pointer", fontFamily: "inherit", textAlign: "center", opacity: aEnviarReforco ? 0.6 : 1 }}>
+                                <div style={{ fontSize: "0.72em", fontWeight: 700, color: sel ? c.color : "#C8C0B0", lineHeight: 1.2, overflowWrap: "anywhere" }}>{c.label}</div>
+                                <div style={{ fontSize: "0.62em", color: "#8A8070", marginTop: 4 }}>Disponível</div>
+                                <div style={{ fontSize: "0.68em", fontWeight: 700, color: dispC >= 0 ? "#DDD" : "#EF4444", marginTop: 1, overflowWrap: "anywhere" }}>{fmtKz(Math.max(0, dispC))}</div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      {erroReforco && <div role="alert" style={{ fontSize: "0.78em", color: reforcoInfo ? "#F59E0B" : "#EF4444", marginTop: 6, lineHeight: 1.4 }}>{erroReforco}</div>}
                       </>
                     ) : (
                       <button
-                        onClick={() => { setErroReforco(null); setAddandoId(obj.id); }}
+                        onClick={() => { setErroReforco(null); setReforcoInfo(false); setCatOrigem(obj.categoria); setAddandoId(obj.id); }}
                         style={{ width: "100%", marginTop: 10, background: `${cat?.color}18`, border: `1px solid ${cat?.color}55`, borderRadius: 10, padding: "10px", color: cat?.color, fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit" }}>
                         + Registar poupança
                       </button>
@@ -6312,6 +6959,7 @@ export default function App() {
     const { data: sub } = supabase.auth.onAuthStateChange((_evt, session) => {
       const uid = session?.user?.id ?? null;
       setUserId(uid);
+      wpAoMudarSessao(uid); // subscrição Push de outra conta, ou sem sessão: cancela-se neste navegador
       // Se a sessão desaparece (logout/expirou), volta a auth
       if (!uid) { setScreen("auth"); setIsAdmin(false); }
     });
@@ -6550,6 +7198,7 @@ export default function App() {
     setPerfilLido(false); setPerfilFalhou(null);
     metricasPendentes.current = { uid: null, gasto: false, rendimento: false };
     setNotificacoes([]); setMostrarNotificacoes(false);
+    wpCancelarSeguro({ aplica: d => !d || (!!uidSaida && d.uid === uidSaida), pendenciaUid: null }).catch(() => {}); setWebPushOk(false); setAbrirNotifPendente(false); // Push: subscrição local desta conta fora (o servidor foi avisado antes, quando havia sessão)
     setPagConfirmado(null); pagConfirmadoEmCurso.current = false;
     setGuiaAtivo(null); guiaAutoMostrado.current = false; guiaPagMostrado.current = false; setReinicioOk(false);
     setGuiasSessao({}); guiasPendentes.current = { uid: null, itens: {} };
@@ -6567,6 +7216,7 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    await wpAoSair(userIdRef.current); // desactiva ESTE dispositivo (sem revogar as preferências) enquanto ainda há sessão
     try { await supabase.auth.signOut(); } catch (e) {}
     limparSessaoLocal();
   };
@@ -6576,6 +7226,7 @@ export default function App() {
   // o Supabase mantém a sessão guardada e ela seria restaurada ao recarregar. Só se confirmar,
   // faz a limpeza local (estado, cache, userId) e volta ao ecrã de autenticação.
   const handleTrocarConta = async () => {
+    await wpAoSair(userIdRef.current); // desactiva ESTE dispositivo (sem revogar as preferências) enquanto ainda há sessão
     try {
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
@@ -6940,7 +7591,7 @@ export default function App() {
   // servidor confirmar, e então os dados são lidos do servidor (também quando ja_aplicado é true). O identificador da
   // operação mantém-se entre tentativas do mesmo pedido, para o servidor nunca aplicar o mesmo reforço duas vezes.
   const reforcoEmCurso = useRef(false);
-  const handleAddToGoal = async (id, valor) => {
+  const handleAddToGoal = async (id, valor, categoriaOrigem) => {
     if (!userId) return { ok: false, mensagem: "Sessão indisponível. Entra de novo." };
     if (reforcoEmCurso.current) return { ok: false, duplicado: true };
     if (reinicioPendenteRef.current) return { ok: false, mensagem: "Há um reinício financeiro por confirmar. Confirma-o primeiro." };
@@ -6949,7 +7600,8 @@ export default function App() {
     const periodo = soData(base.dataRecebimento);
     const quantia = Math.floor(Number(valor));
     const obj = (base.objectivos || []).find(g => g && g.id === id);
-    if (!obj || !(quantia > 0) || !periodo) return { ok: false, mensagem: "Indica um valor válido." };
+    const catOrig = categoriaOrigem === undefined || categoriaOrigem === null ? (obj && obj.categoria) : categoriaOrigem;
+    if (!obj || !(quantia > 0) || !periodo || !IDS_CATS.includes(catOrig)) return { ok: false, mensagem: "Indica um valor válido e a categoria de onde sai." };
     if (base.semEntradaInicial) return { ok: false, mensagem: "Só podes registar reforços depois de receberes o rendimento." };
     reforcoEmCurso.current = true;
     const meu = { tipo: "reforco" };
@@ -6969,25 +7621,44 @@ export default function App() {
         sincRef.current = actual;
       }
       const revisao = (estadoActualRef.current || state).revisaoFinanceira || 0;
-      const chave = `${uid}|${id}|${quantia}|${periodo}`;
       const ops = lerOpsReforco(uid);
-      if (!ops[chave]) { ops[chave] = { operacao: novoUuid(), criadoEm: Date.now() }; }
-      gravarOpsReforco(uid, ops);          // guardado ANTES da chamada: sobrevive a actualizar a página
+      // Uma operação pendente deste objectivo resolve-se PRIMEIRO, com exactamente os parâmetros originais (nunca se cria
+      // outra para contornar um resultado incerto).
+      const pendente = pendentesReforco(ops, uid, base.objectivos).find(x => String(x.p.objectivoId) === String(id));
+      let alvo;
+      if (pendente) alvo = pendente;
+      else {
+        const chave = `${uid}|${id}|${quantia}|${periodo}|${catOrig}`;
+        if (!ops[chave]) ops[chave] = { operacao: novoUuid(), criadoEm: Date.now(), objectivoId: id, valor: quantia, periodo, categoria: catOrig };
+        alvo = { chave, op: ops[chave], legado: false, p: { objectivoId: id, valor: quantia, periodo, categoria: catOrig } };
+      }
+      const outroPedido = !!pendente && !(pendente.p.valor === quantia && pendente.p.periodo === periodo && pendente.p.categoria === catOrig);
+      const chave = alvo.chave;
+      // Guardado (e confirmado) ANTES da chamada: sobrevive a actualizar a página. Sem persistência não se envia nada.
+      if (!pendente && !gravarOpsReforco(uid, ops)) return { ok: false, mensagem: "Não foi possível guardar este reforço com segurança neste aparelho, por isso não foi enviado. Verifica o armazenamento do navegador e tenta de novo." };
       const esquecerOp = () => { const o = lerOpsReforco(uid); delete o[chave]; gravarOpsReforco(uid, o); };
-      const res = await registarReforcoObjectivo({ operacao: ops[chave].operacao, objectivoId: id, valor: quantia, revisao, periodo });
+      const descPend = `${fmtKz(alvo.p.valor)}${alvo.p.categoria ? ` de ${(CATS.find(c => c.id === alvo.p.categoria) || {}).label || alvo.p.categoria}` : ""}`;
+      const res = await registarReforcoObjectivo({ operacao: alvo.op.operacao, objectivoId: alvo.p.objectivoId, valor: alvo.p.valor, revisao, periodo: alvo.p.periodo, categoriaOrigem: alvo.legado ? undefined : alvo.p.categoria });
       if (!mesmaSessao(uid, sessao)) return { ok: false };
       if (res.estado === "ok") {
-        esquecerOp();
+        // A operação só se esquece depois de os dados do servidor terem sido lidos e aplicados; antes disso fica pendente
+        // (mesmo UUID e parâmetros), e repeti-la só devolve «já aplicado».
         const lido = await recarregarDoServidor();   // dados confirmados pelo servidor (movimentos, acumulado, revisão)
         if (!mesmaSessao(uid, sessao)) return { ok: false };
-        if (!lido && tratarConflitoRef.current) tratarConflitoRef.current(); // repete a leitura e mantém as gravações suspensas até lá
+        if (!lido) {
+          if (tratarConflitoRef.current) tratarConflitoRef.current(); // repete a leitura e mantém as gravações suspensas até lá
+          return { ok: false, mensagem: "O reforço foi registado, mas não foi possível actualizar os teus dados. Verifica a ligação e toca em Guardar de novo para confirmar: não será registado duas vezes." };
+        }
+        esquecerOp();
+        if (outroPedido) return { ok: false, info: true, mensagem: `O reforço anterior (${descPend}) ficou registado. Confirma os valores e regista o novo reforço, se for preciso.` };
         return { ok: true, jaAplicado: !!res.jaAplicado };
       }
       if (res.estado === "conflito") {
         if (tratarConflitoRef.current) tratarConflitoRef.current();
         return { ok: false, mensagem: "Os teus dados foram alterados noutro aparelho. Carregámos o que está guardado; confirma e tenta de novo." };
       }
-      if (res.estado === "recusado") { esquecerOp(); return { ok: false, mensagem: "Não foi possível registar o reforço." }; }
+      if (res.estado === "recusado") { esquecerOp(); return { ok: false, mensagem: outroPedido ? `O reforço anterior (${descPend}) não foi aceite. Confirma os valores e tenta de novo.` : "Não foi possível registar o reforço." }; }
+      if (outroPedido) return { ok: false, mensagem: `Tens um reforço anterior por confirmar (${descPend}). Verifica a ligação e tenta de novo: será resolvido primeiro e não será registado duas vezes.` };
       return { ok: false, mensagem: "Não conseguimos confirmar o reforço. Verifica a ligação e tenta de novo: não será registado duas vezes." };
     } finally {
       reforcoEmCurso.current = false;
@@ -7040,6 +7711,8 @@ export default function App() {
   const continuarPagRef = useRef(null);
   const [mostrarPagarJa, setMostrarPagarJa] = useState(false);   // ecrã de pagamento antecipado (durante teste)
   const [mostrarParabens, setMostrarParabens] = useState(false); // "Parabéns, tens acesso" após ativação
+  const [webPushOk, setWebPushOk] = useState(false);   // o servidor diz que o Web Push está disponível (guia «notificacoes-push»)
+  const [abrirNotifPendente, setAbrirNotifPendente] = useState(() => { try { return new URLSearchParams(window.location.search).get("abrir") === "notificacoes"; } catch (e) { return false; } });
   const [guiaAtivo, setGuiaAtivo] = useState(null);   // guia aberto agora: { id, modo: "auto" | "manual", voltarA? }
   const [guiasSessao, setGuiasSessao] = useState({});
   const guiasPendentes = useRef({ uid: null, itens: {} });                   // guias vistos ainda por confirmar no servidor: { id: versão }
@@ -7182,11 +7855,50 @@ export default function App() {
   }, [userId]);
 
   const abrirNotificacoes = async () => {
+    const uid = userIdRef.current, sessao = sessaoId.current;
     setMostrarNotificacoes(true);
-    if (!userId) return;
-    const lista = await carregarNotificacoes(userId);
-    if (lista) setNotificacoes(lista);
+    if (!uid) return;
+    const lista = await carregarNotificacoes(uid);
+    if (!lista || !mesmaSessao(uid, sessao)) return;
+    const s = await sessaoAtual();                          // a lista só se aplica se a sessão autenticada ainda for a mesma
+    if (!s || !s.user || s.user.id !== uid || !mesmaSessao(uid, sessao)) return;
+    setNotificacoes(lista);
   };
+  // Disponibilidade do Web Push segundo o servidor (para o guia), independente das Definições estarem abertas.
+  const noEcraGuias = screen === "guias";
+  useEffect(() => {
+    if (!userId || !authReady || aCarregar || !perfilLido) return;
+    const uid = userId, sessao = sessaoId.current;
+    let cancelado = false;
+    (async () => {
+      const r = await wpRpc("klaco_web_push_consultar_estado", {}, uid);
+      if (cancelado || !mesmaSessao(uid, sessao) || !r.ok) return;     // falha de consulta: não altera o que já se sabe
+      setWebPushOk(r.dados.disponivel === true);
+    })();
+    return () => { cancelado = true; };
+  }, [userId, authReady, aCarregar, perfilLido, noEcraGuias]);
+  // Um pedido pendente de abrir as notificações pertence à sessão que o recebeu: se a conta mudar, descarta-se.
+  const userIdAnteriorPush = useRef(null);
+  useEffect(() => {
+    if (userIdAnteriorPush.current && userIdAnteriorPush.current !== userId) setAbrirNotifPendente(false);
+    userIdAnteriorPush.current = userId;
+  }, [userId]);
+  // Toque numa notificação Push: a app só mostra as notificações internas se houver sessão, perfil lido, conta
+  // configurada e nenhum bloqueio (PIN, termos, acesso terminado); sem sessão, o pedido descarta-se.
+  useEffect(() => {
+    const aoMensagem = (ev) => { if (ev.data && ev.data.tipo === "klaco-abrir-notificacoes") setAbrirNotifPendente(true); };
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.addEventListener("message", aoMensagem);
+    try { if (new URLSearchParams(window.location.search).has("abrir")) window.history.replaceState(null, "", window.location.pathname + window.location.hash); } catch (e) {}
+    return () => navigator.serviceWorker.removeEventListener("message", aoMensagem);
+  }, []);
+  useEffect(() => {
+    if (!abrirNotifPendente || !authReady) return;
+    if (!userId) { setAbrirNotifPendente(false); return; }   // sem sessão: não abre nada
+    if (aCarregar || !perfilLido || !state.setup || bloqueado || definirPin || trialExpired || termosVerif.estado !== "ok" || termosVerif.uid !== userId) return;
+    setAbrirNotifPendente(false);
+    abrirNotificacoes();
+  }, [abrirNotifPendente, authReady, userId, aCarregar, perfilLido, state.setup, bloqueado, definirPin, trialExpired, termosVerif]);
   // O contador só muda depois de o servidor confirmar a atualização de lida/lida_em.
   const marcarLidas = async (ids) => {
     const ok = await marcarNotificacoesLidas(ids);
@@ -7307,7 +8019,7 @@ export default function App() {
     !(trialExpired || mostrarPagarJa || mostrarParabens || mostrarAvaliacao || mostrarPartilhaInstagram || mostrarNotificacoes) &&
     !avisoPrioritario && !guiaAtivo && !guiaAutoMostrado.current;
   const guiaAuto = podeMostrarGuia
-    ? (guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv }).find(x => !x.semAuto && !guiaVisto(guiasVistos(), x) && screen === (x.ecra || "dashboard")) || null)
+    ? (guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk }).find(x => !x.semAuto && !guiaVisto(guiasVistos(), x) && screen === (x.ecra || "dashboard")) || null)
     : null;
   const guiaAutoId = guiaAuto ? guiaAuto.id : null;
   useEffect(() => {
@@ -7648,11 +8360,12 @@ export default function App() {
         </>
       )}
       {screen === "admin"      && isAdmin && <AdminScreen onBack={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "administracao", modo: "manual" })} />}
-      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onToggleNotif={handleToggleNotif} onBack={() => setScreen("dashboard")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={textoPlano + (pagamentoPendenteSrv ? " · pagamento por confirmar" : "")} acesso={infoAcesso} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft} />}
+      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onToggleNotif={handleToggleNotif} onBack={() => setScreen("dashboard")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={textoPlano + (pagamentoPendenteSrv ? " · pagamento por confirmar" : "")} acesso={infoAcesso} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft}
+                                     pushCtx={userId ? { uid: userId, sessao: () => ({ uid: userIdRef.current, sessao: sessaoId.current }), mesma: mesmaSessao } : null} onPushDisponivel={setWebPushOk} onGuiaPush={() => setGuiaAtivo({ id: "notificacoes-push", modo: "manual" })} />}
       {screen === "etiquetas"  && <EtiquetasScreen etiquetasCustom={state.etiquetasCustom || {}} onDelete={handleDeleteEtiqueta} onBack={() => setScreen("settings")} />}
       {screen === "editarDados" && <EditarDadosScreen state={state} onSave={handleSettingsSave} onBack={() => setScreen("settings")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} />}
       {screen === "reiniciar"   && <ReiniciarVidaFinanceiraScreen state={state} pendente={reinicioPendente} onVoltar={() => setScreen("settings")} onExecutar={handleReiniciar} onVerificar={handleVerificarReinicio} onConcluir={() => setScreen("dashboard")} />}
-      {screen === "guias"       && <GuiasScreen guias={ordenarGuias(guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv }), condicaoSrv)} visualizados={guiasVistos()} onBack={() => setScreen("settings")}
+      {screen === "guias"       && <GuiasScreen guias={ordenarGuias(guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk }), condicaoSrv)} visualizados={guiasVistos()} onBack={() => setScreen("settings")}
                                      onVer={(g) => { if (g.ecra && g.ecra !== screen) setScreen(g.ecra); setGuiaAtivo({ id: g.id, modo: "manual", voltarA: "guias" }); }} />}
       {screen === "convite"     && <ConviteScreen convite={convite.uid === userId ? convite : { estado: "a_carregar" }} diasAtivos={diasAtivos} onBack={() => setScreen("dashboard")} onRecarregar={carregarConvite} onObterCodigo={obterCodigoConvite}
                                               onGuia={convitesOk ? () => setGuiaAtivo({ id: "convites", modo: "manual" }) : null} />}
