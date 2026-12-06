@@ -573,7 +573,7 @@ const WP_CATEGORIAS = [
 ];
 const WP_CHAVE_DONO = "klaco_webpush_dono";
 const WP_CHAVE_PEND = (uid) => `klaco_webpush_pend:${uid}`;
-const wpVapid = () => (typeof process !== "undefined" && process.env && process.env.REACT_APP_VAPID_PUBLIC_KEY) || "";
+const wpVapid = () => process.env.REACT_APP_VAPID_PUBLIC_KEY || "";
 const wpSuportado = () => typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 const wpEIos = () => /iPad|iPhone|iPod/.test(navigator.userAgent || "") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const wpInstalada = () => (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches) || window.navigator.standalone === true;
