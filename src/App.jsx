@@ -2630,7 +2630,9 @@ function GrupoConfig({ titulo, children }) {
 // ── NOTIFICAÇÕES PUSH (secção das Definições) ────────────────────────────────
 // ctx: { uid, sessao() → { uid, sessao }, mesma(uid, sessao) → bool }: cada operação guarda o utilizador e a sessão com
 // que começou e só actua se continuarem a ser os mesmos (respostas atrasadas nunca afectam outra conta).
-function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
+// Secção única «Notificações»: Lembrete diário e Novidades e promoções (consentimentos já existentes em notifLembrete/
+// notifNovidades) + autorização de notificações no telemóvel, que reutiliza o Web Push e as RPCs já existentes.
+function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif }) {
   const [fase, setFase] = useState("a_carregar");      // a_carregar | ok | erro
   const [estado, setEstado] = useState(null);          // resposta de klaco_web_push_consultar_estado
   const [canal, setCanal] = useState(null);            // preferências do canal web_push (null = não foi possível ler)
@@ -2639,7 +2641,8 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const [permissao, setPermissao] = useState(wpSuportado() ? Notification.permission : "unsupported");
   const [ocupado, setOcupado] = useState(null);
   const [msg, setMsg] = useState(null);
-  const [dialogo, setDialogo] = useState(null);         // { tipo: "activar" | "dispositivo" | "global" | "este", dispositivo?, cats? }
+  const [dialogo, setDialogo] = useState(null);         // { tipo: "dispositivo" | "global" | "este", dispositivo? }
+  const [mais, setMais] = useState(false);              // «Mais opções»: outras categorias, dispositivos e desactivar em todos
   // Ciclo de vida compatível com React.StrictMode: o efeito repõe true na montagem e põe false na limpeza.
   const vivo = useRef(true);
   const geracao = useRef(0);       // só a última leitura (desta montagem e sessão) altera o estado
@@ -2654,6 +2657,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     if (!uid) return;
     const ger = ++geracao.current;
     const epoca = wpEpoca;
+    tentouAlinhar.current = "";
     const vale = () => vivo.current && ger === geracao.current && ctx.mesma(uid, sessao) && epoca === wpEpoca;
     const [e, pr] = await Promise.all([
       wpRpc("klaco_web_push_consultar_estado", {}, uid),
@@ -2703,8 +2707,8 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     const epoca = wpEpoca;
     const valida = () => ctx.mesma(uid, sessao) && epoca === wpEpoca;   // a sessão é a mesma que iniciou a operação
     try {
-      if (!suportado) return aviso({ tipo: "erro", texto: "Este navegador não suporta notificações Push." });
-      if (!bytesChave) return aviso({ tipo: "erro", texto: "As notificações Push não estão disponíveis neste momento." });
+      if (!suportado) return aviso({ tipo: "erro", texto: "Este navegador não permite notificações no telemóvel." });
+      if (!bytesChave) return aviso({ tipo: "erro", texto: "As notificações no telemóvel não estão disponíveis neste momento." });
       if (!versao) return aviso({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." });
       if (!prefsLidas) return aviso({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." });
       let perm = Notification.permission;
@@ -2737,7 +2741,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
         let criada = false;
         if (!sub) {
           try { sub = await c.reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytesChave }); criada = true; }
-          catch (e) { return { erro: "Não foi possível activar as notificações Push neste navegador." }; }
+          catch (e) { return { erro: "Não foi possível activar as notificações neste navegador." }; }
         }
         const descartar = async () => { await wpCancelarSemSerie(null, sub.endpoint); };   // cancela (e confirma) a subscrição criada/pendente; só apaga metadados dela
         if (!valida()) { if (criada) await descartar(); return { fim: true }; }
@@ -2775,10 +2779,10 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
       if (resultado && resultado.ocupadoOutroSeparador) return aviso({ tipo: "erro", texto: "Há outra operação de notificações em curso noutro separador. Aguarda um momento e tenta de novo." });
       if (!resultado || resultado.fim || !valida()) return;
       if (resultado.erro) return aviso({ tipo: "erro", texto: resultado.erro });
-      aviso({ tipo: "ok", texto: "Notificações Push activadas neste dispositivo." });
+      aviso({ tipo: "ok", texto: "Notificações activadas neste telemóvel." });
       if (vivo.current) await carregar();
     } catch (e) {
-      if (valida()) aviso({ tipo: "erro", texto: "Não foi possível activar as notificações Push. Tenta de novo." });
+      if (valida()) aviso({ tipo: "erro", texto: "Não foi possível activar as notificações. Tenta de novo." });
     }
   });
 
@@ -2821,14 +2825,14 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     const res = await wpSerie(async () => {
       if (!valida()) return { fim: true };
       const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: false, p_categorias: {}, p_consentimento: false, p_consentimento_versao: null }, uid);
-      if (!r.ok) return { erro: "Não foi possível desactivar as notificações Push. Tenta de novo." };
+      if (!r.ok) return { erro: "Não foi possível desactivar as notificações no telemóvel. Tenta de novo." };
       const dRev = wpLerDono();
       const x = await wpCancelarSemSerie(dd => !dd || dd.uid === uid, dRev ? dRev.endpoint : undefined);
       return x.ok ? { ok: true } : { parcial: true };
     });
     if (!res || res.fim || !valida()) return;
     if (res.erro) return aviso({ tipo: "erro", texto: res.erro });
-    aviso(res.ok ? { tipo: "ok", texto: "Notificações Push desactivadas." } : { tipo: "erro", texto: "As notificações Push foram desactivadas, mas não foi possível cancelar a subscrição deste navegador." });
+    aviso(res.ok ? { tipo: "ok", texto: "Notificações no telemóvel desactivadas." } : { tipo: "erro", texto: "As notificações no telemóvel foram desactivadas, mas não foi possível cancelar a subscrição deste navegador." });
     if (vivo.current) await carregar();
   });
 
@@ -2843,6 +2847,57 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     if (!r.ok) { setCategorias(categorias); setMsg({ tipo: "erro", texto: "Não foi possível guardar a tua escolha. Tenta de novo." }); return; }
     setCanal(prev => ({ ...(prev || {}), activo: true, categorias: novas }));
   });
+
+  // Lembrete diário / Novidades: o interruptor muda sempre o consentimento existente (notifLembrete/notifNovidades). Se o
+  // consentimento das notificações no telemóvel já é válido, a categoria equivalente acompanha-o (todas as categorias são
+  // reenviadas, preservando as outras); se essa gravação falhar, nada muda. Sem consentimento no telemóvel, só muda o primeiro.
+  const alternarNotif = pode("categoria", async (chaveEstado, cat) => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid) return;
+    if (consentimentoValido && prefsLidas) {
+      const novas = { ...categorias, [cat]: !notif[chaveEstado] };
+      const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: novas, p_consentimento: true, p_consentimento_versao: versao }, uid);
+      if (!vivo.current || !ctx.mesma(uid, sessao)) return;
+      if (!r.ok) { setMsg({ tipo: "erro", texto: "Não foi possível guardar a tua escolha. Tenta de novo." }); return; }
+      setCategorias(novas);
+      setCanal(prev => ({ ...(prev || {}), activo: true, categorias: novas }));
+    }
+    onToggleNotif(chaveEstado);
+  });
+  const alinharCategorias = pode("categoria", async (novas) => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid || !consentimentoValido) return;
+    const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: wpCategoriasCompletas(novas), p_consentimento: true, p_consentimento_versao: versao }, uid);
+    if (!vivo.current || !ctx.mesma(uid, sessao) || !r.ok) return;
+    setCategorias(wpCategoriasCompletas(novas));
+    setCanal(prev => ({ ...(prev || {}), activo: true, categorias: wpCategoriasCompletas(novas) }));
+  });
+  // «Permitir notificações»: o toque é a autorização explícita para o envio ao telemóvel. O Lembrete diário e as Novidades
+  // seguem o que o utilizador já escolheu nos interruptores (sem ter de escolher outra vez). As outras cinco categorias
+  // mantêm EXACTAMENTE o que o servidor tem guardado (autorizações e recusas); nunca se ligam sozinhas: só ficam ligadas
+  // se o utilizador já as tinha autorizado, ou quando as liga em «Mais opções».
+  const permitir = () => {
+    if (bloq.current) return;
+    if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
+    if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Desactiva um para activar este.` }); return; }
+    activar({ ...categorias, lembretes: !!notif.notifLembrete, novidades: !!notif.notifNovidades });
+  };
+  // Consistência entre os interruptores e o telemóvel (só no sentido que restringe): se o consentimento do telemóvel está
+  // válido e um interruptor está desligado, essa categoria não pode continuar ligada no servidor. Nunca liga nada, nunca
+  // mexe nas notificações internas e só tenta uma vez por leitura (sem repetições em ciclo).
+  const tentouAlinhar = useRef("");
+  useEffect(() => {
+    if (fase !== "ok" || !prefsLidas || !consentimentoValido || ocupado) return;
+    const novas = { ...categorias };
+    if (!notif.notifLembrete && novas.lembretes === true) novas.lembretes = false;
+    if (!notif.notifNovidades && novas.novidades === true) novas.novidades = false;
+    if (novas.lembretes === categorias.lembretes && novas.novidades === categorias.novidades) return;
+    const sig = ctx.uid + JSON.stringify(novas);
+    if (tentouAlinhar.current === sig) return;
+    tentouAlinhar.current = sig;
+    alinharCategorias(novas);
+    // eslint-disable-next-line
+  }, [fase, prefsLidas, consentimentoValido, categorias, notif.notifLembrete, notif.notifNovidades, ocupado]);
 
   const iosPorInstalar = wpEIos() && !wpInstalada();
   const permissaoTxt = permissao === "granted" ? "Permitidas" : permissao === "denied" ? "Bloqueadas no navegador" : permissao === "default" ? "Ainda por pedir" : "Não suportadas";
@@ -2861,77 +2916,67 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     return t;
   };
 
+  const outrasCats = WP_CATEGORIAS.filter(([k]) => k !== "lembretes" && k !== "novidades");
+  const mostrarPermitir = podeActivar && prefsLidas && !local.indef && !esteActivo && permissao !== "denied";
+  const introTel = fase === "ok" && disponivel && !esteActivo && (suportado || iosPorInstalar);
+  const haBloco = fase !== "ok" || introTel || esteActivo || algoParaGerir || !prefsLidas || local.indef || (disponivel && onGuia) || (disponivel && !suportado && !iosPorInstalar);
   return (
-    <GrupoConfig titulo="NOTIFICAÇÕES PUSH">
-      {fase === "a_carregar" && caixa("A verificar as notificações Push…")}
+    <GrupoConfig titulo="NOTIFICAÇÕES">
+      <LinhaConfig icone="bell" tipo="toggle" titulo="Lembrete diário" sub="Lembra-te de registar os teus gastos e entradas." ativo={!!notif.notifLembrete} onToggle={() => !bloq.current && alternarNotif("notifLembrete", "lembretes")} />
+      <LinhaConfig icone="megaphone" tipo="toggle" titulo="Novidades e promoções" sub="Ofertas e actualizações da Klaco." ativo={!!notif.notifNovidades} onToggle={() => !bloq.current && alternarNotif("notifNovidades", "novidades")} ultimo={!haBloco} />
+      {fase === "a_carregar" && caixa("A verificar as notificações no telemóvel…")}
       {fase === "erro" && (
         <>
-          {caixa("Não foi possível ver o estado das notificações Push. Verifica a ligação e tenta de novo.", "#EF4444")}
+          {caixa("Não foi possível ver o estado das notificações no telemóvel. Verifica a ligação e tenta de novo.", "#EF4444")}
           <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={() => { setFase("a_carregar"); carregar(); }} ultimo />
         </>
       )}
-      {fase === "ok" && !disponivel && caixa("As notificações Push ainda não estão disponíveis. As notificações dentro da Klaco continuam a funcionar.")}
-      {fase === "ok" && disponivel && !suportado && !iosPorInstalar && caixa("Este navegador não suporta notificações Push. As notificações dentro da Klaco continuam a funcionar.")}
-      {fase === "ok" && disponivel && iosPorInstalar && caixa("No iPhone ou iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e volta aqui para activar.")}
-      {fase === "ok" && disponivel && suportado && !iosPorInstalar && !chave && caixa("As notificações Push não estão disponíveis neste momento.")}
+      {fase === "ok" && disponivel && !suportado && !iosPorInstalar && caixa("Este navegador não permite notificações no telemóvel. As notificações dentro da Klaco continuam a funcionar.")}
       {fase === "ok" && !prefsLidas && (
         <>
-          {caixa("Não foi possível ler as tuas preferências de notificações Push. Verifica a ligação e tenta de novo.", "#EF4444")}
+          {caixa("Não foi possível ler as tuas preferências de notificações. Verifica a ligação e tenta de novo.", "#EF4444")}
           <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={() => { setFase("a_carregar"); carregar(); }} />
         </>
       )}
       {fase === "ok" && local.indef && caixa("Não foi possível verificar as notificações neste navegador.", "#EF4444")}
-      {podeActivar && !local.indef && (
-        <LinhaConfig icone="phone" tipo="toggle" titulo="Neste dispositivo" ativo={esteActivo}
-          sub={ocupado === "activar" ? "A activar…" : esteActivo ? "Activas" : noLimite ? `Limite de ${max} dispositivos atingido` : "Desactivadas"}
-          onToggle={() => {
-            if (bloq.current) return;
-            if (esteActivo) { setDialogo({ tipo: "este" }); return; }
-            if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
-            if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Desactiva um para activar este.` }); return; }
-            // Preferências já guardadas (mesmo com tudo desactivado) mantêm-se; só na primeira activação se propõem as predefinidas.
-            setDialogo({ tipo: "activar", cats: temEscolhas ? categorias : { ...wpCategoriasCompletas(null), lembretes: true, alertas_financeiros: true, objectivos: true, subscricoes: true, pagamentos: true, convites: true } });
-          }} />
+      {introTel && caixa("Recebe as tuas notificações no telemóvel, mesmo com a aplicação fechada.")}
+      {introTel && iosPorInstalar && caixa("No iPhone ou iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e volta aqui para permitir.")}
+      {introTel && suportado && permissao === "denied" && caixa("Bloqueaste as notificações neste navegador. Para as receberes, permite as notificações da Klaco nas definições do site.")}
+      {mostrarPermitir && (
+        <LinhaConfig icone="phone" titulo="Permitir notificações"
+          sub={ocupado === "activar" ? "A activar…" : noLimite ? `Limite de ${max} dispositivos atingido` : "Toca para receber neste telemóvel"}
+          onClick={permitir} ultimo={!(algoParaGerir || (disponivel && onGuia))} />
       )}
-      {fase === "ok" && suportado && caixa(`Permissão do navegador: ${permissaoTxt}.${permissao === "denied" ? " Para voltar a activar, permite as notificações da Klaco nas definições do site." : ""}`)}
-      {msg && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
-      {fase === "ok" && prefsLidas && consentimentoValido && WP_CATEGORIAS.map(([k, rot, sub]) => (
-        <LinhaConfig key={k} icone="bell" tipo="toggle" titulo={rot} sub={sub} ativo={!!categorias[k]} onToggle={() => alterarCategoria(k)} />
-      ))}
-      {fase === "ok" && activos.map((d, i) => (
-        <LinhaConfig key={String(wpIdDispositivo(d)) + i} icone="phone" titulo={rotuloDisp(d)} sub={subDisp(d)} onClick={() => !bloq.current && setDialogo({ tipo: "dispositivo", dispositivo: d })} />
-      ))}
+      {fase === "ok" && esteActivo && caixa("Notificações activas neste telemóvel.", "#22C55E")}
+      {fase === "ok" && esteActivo && !Object.values(categorias).some(Boolean) && caixa("Liga o Lembrete diário ou as Novidades e promoções para começares a receber avisos.")}
+      {fase === "ok" && esteActivo && (
+        <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar neste dispositivo" sub="Deixas de receber neste telemóvel" onClick={() => !bloq.current && setDialogo({ tipo: "este" })} />
+      )}
+      {msg && !(msg.tipo === "ok" && esteActivo) && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
       {fase === "ok" && algoParaGerir && (
-        <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar todas as notificações Push" sub="Em todos os teus dispositivos" onClick={() => !bloq.current && setDialogo({ tipo: "global" })} ultimo={!(onGuia && disponivel)} />
+        <LinhaConfig icone="list" titulo="Mais opções" sub={mais ? "Esconder" : "Outros avisos, dispositivos e desactivar em todos"} onClick={() => setMais(v => !v)} ultimo={!mais && !(disponivel && onGuia)} />
+      )}
+      {fase === "ok" && algoParaGerir && mais && (
+        <>
+          {prefsLidas && consentimentoValido && outrasCats.map(([k, rot, sub]) => (
+            <LinhaConfig key={k} icone="bell" tipo="toggle" titulo={rot} sub={sub} ativo={!!categorias[k]} onToggle={() => alterarCategoria(k)} />
+          ))}
+          {activos.map((d, i) => (
+            <LinhaConfig key={String(wpIdDispositivo(d)) + i} icone="phone" titulo={rotuloDisp(d)} sub={subDisp(d)} onClick={() => !bloq.current && setDialogo({ tipo: "dispositivo", dispositivo: d })} />
+          ))}
+          <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar em todos os dispositivos" sub="Deixas de receber no telemóvel em todos" onClick={() => !bloq.current && setDialogo({ tipo: "global" })} ultimo={!(disponivel && onGuia)} />
+        </>
       )}
       {fase === "ok" && disponivel && onGuia && (
-        <LinhaConfig icone="bulb" titulo="Como activar as notificações Push" sub="Passo a passo" onClick={onGuia} ultimo />
+        <LinhaConfig icone="bulb" titulo="Como receber notificações no telemóvel" sub="Passo a passo" onClick={onGuia} ultimo />
       )}
 
       {dialogo && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 200, animation: "slideUp 0.25s ease" }}>
           <div style={{ width: "100%", maxWidth: 480, maxHeight: "90vh", overflowY: "auto", background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "28px 24px 40px" }}>
-            {dialogo.tipo === "activar" && (
-              <>
-                <div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Activar notificações Push</div>
-                <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.6, marginBottom: 14 }}>
-                  Vais receber avisos neste dispositivo, só das categorias que escolheres. Não mostram valores nem dados financeiros: ao tocar, abres a Klaco e vês os detalhes lá dentro. Podes desactivar quando quiseres.
-                </p>
-                {WP_CATEGORIAS.map(([k, rot, sub]) => (
-                  <button key={k} onClick={() => setDialogo(prev => ({ ...prev, cats: { ...prev.cats, [k]: !prev.cats[k] } }))} aria-pressed={!!dialogo.cats[k]}
-                    style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: dialogo.cats[k] ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${dialogo.cats[k] ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 12, padding: "10px 12px", marginBottom: 8, cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
-                    <div style={{ width: 22, height: 22, borderRadius: 7, border: `2px solid ${dialogo.cats[k] ? "#F59E0B" : "#3A3A3A"}`, background: dialogo.cats[k] ? "#F59E0B" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                      {dialogo.cats[k] && <Icone nome="check" size={12} color="#000" sw={3.2} />}
-                    </div>
-                    <div><div style={{ fontSize: "0.9em", fontWeight: 700, color: "#E8E0D0" }}>{rot}</div><div style={{ fontSize: "0.76em", color: "#8A8070", marginTop: 1 }}>{sub}</div></div>
-                  </button>
-                ))}
-                <button onClick={() => activar(dialogo.cats)} style={{ width: "100%", background: "#F59E0B", border: "none", borderRadius: 14, padding: "15px", color: "#1A1203", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", margin: "8px 0 10px" }}>Activar e permitir</button>
-              </>
-            )}
-            {dialogo.tipo === "este" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar neste dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações Push neste dispositivo. As escolhas das categorias ficam guardadas.</p><button onClick={() => desactivar(null)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
-            {dialogo.tipo === "dispositivo" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar este dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>{rotuloDisp(dialogo.dispositivo)} deixa de receber notificações Push. Os outros dispositivos não mudam.</p><button onClick={() => desactivar(dialogo.dispositivo)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
-            {dialogo.tipo === "global" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar todas as notificações Push?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Retiras o teu consentimento e deixas de receber Push em todos os dispositivos. As notificações dentro da Klaco continuam a funcionar.</p><button onClick={() => revogar()} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar tudo</button></>)}
+            {dialogo.tipo === "este" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar neste dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações neste telemóvel. As tuas escolhas ficam guardadas.</p><button onClick={() => desactivar(null)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
+            {dialogo.tipo === "dispositivo" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar este dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>{rotuloDisp(dialogo.dispositivo)} deixa de receber notificações. Os outros dispositivos não mudam.</p><button onClick={() => desactivar(dialogo.dispositivo)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
+            {dialogo.tipo === "global" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar em todos os dispositivos?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações no telemóvel em todos os dispositivos. As notificações dentro da Klaco continuam a funcionar.</p><button onClick={() => revogar()} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar tudo</button></>)}
             <button onClick={() => setDialogo(null)} style={{ width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit" }}>Cancelar</button>
           </div>
         </div>
@@ -2998,13 +3043,16 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
 
         <GrupoConfig titulo="CONTA">
           {!isAdmin && <LinhaConfig icone="card" titulo="Meu plano" sub={planoSub} onClick={onOpenPlano} />}
-          <LinhaConfig icone="user" titulo="Editar os meus dados" sub="Nome, rendimento, datas e percentagens" onClick={onEditarDados} />
-          {/* [DEV] Cada interruptor reflecte o consentimento. O backend só envia cada tipo a quem tem o respectivo consentimento ligado. */}
-          <LinhaConfig icone="bell" tipo="toggle" titulo="Lembrete diário" sub="Saber quanto podes gastar hoje" ativo={state.notifLembrete} onToggle={() => onToggleNotif("notifLembrete")} />
-          <LinhaConfig icone="megaphone" tipo="toggle" titulo="Novidades e promoções" sub="Ofertas e atualizações da Klaco" ativo={state.notifNovidades} onToggle={() => onToggleNotif("notifNovidades")} ultimo />
+          <LinhaConfig icone="user" titulo="Editar os meus dados" sub="Nome, rendimento, datas e percentagens" onClick={onEditarDados} ultimo />
         </GrupoConfig>
 
-        {pushCtx && <NotificacoesPushSecao ctx={pushCtx} onDisponivel={onPushDisponivel} onGuia={onGuiaPush} />}
+        {/* [DEV] Cada interruptor reflecte o consentimento. O backend só envia cada tipo a quem tem o respectivo consentimento ligado. */}
+        {pushCtx ? <NotificacoesPushSecao ctx={pushCtx} onDisponivel={onPushDisponivel} onGuia={onGuiaPush} notif={state} onToggleNotif={onToggleNotif} /> : (
+          <GrupoConfig titulo="NOTIFICAÇÕES">
+            <LinhaConfig icone="bell" tipo="toggle" titulo="Lembrete diário" sub="Lembra-te de registar os teus gastos e entradas." ativo={state.notifLembrete} onToggle={() => onToggleNotif("notifLembrete")} />
+            <LinhaConfig icone="megaphone" tipo="toggle" titulo="Novidades e promoções" sub="Ofertas e actualizações da Klaco." ativo={state.notifNovidades} onToggle={() => onToggleNotif("notifNovidades")} ultimo />
+          </GrupoConfig>
+        )}
 
         <GrupoConfig titulo="O TEU DINHEIRO">
           <LinhaConfig icone="list" titulo="Todas as despesas" sub="Ver, editar ou apagar" onClick={onVerDespesas} />
@@ -3691,25 +3739,25 @@ const GUIAS = [
     ],
   },
   {
-    // Só se abre à mão (Definições → Notificações Push, ou Guias): disponível quando o servidor tem o Web Push disponível.
-    id: "notificacoes-push", versao: 1, funcionalidade: "notificacoes-push", ecra: "settings", requer: "web-push", semAuto: true,
-    titulo: "Como activar as notificações Push",
-    descricao: "Activar, escolher o que recebes e gerir os teus dispositivos.",
+    // Só se abre à mão (Definições → Notificações, ou Guias): disponível quando o servidor tem o Web Push disponível.
+    id: "notificacoes-push", versao: 2, funcionalidade: "notificacoes-push", ecra: "settings", requer: "web-push", semAuto: true,
+    titulo: "Como receber notificações no telemóvel",
+    descricao: "Escolher o que recebes e permitir os avisos neste telemóvel.",
     passos: [
-      { titulo: "Activar neste dispositivo",
-        texto: "Em Definições, na secção Notificações Push, liga «Neste dispositivo» e confirma. A Klaco só pede permissão ao navegador depois de tu tocares para activar." },
-      { titulo: "Permissões do navegador",
-        texto: "Se carregares em «Bloquear» ou «Não permitir», o navegador deixa de perguntar. Para voltar a activar, abre as definições do site no navegador e permite as notificações da Klaco." },
-      { titulo: "Escolhe o que recebes",
-        texto: "Depois de activar, liga ou desliga cada categoria: lembretes, alertas, objectivos, subscrição, pagamentos, convites e novidades. A escolha vale para todos os teus dispositivos." },
-      { titulo: "Os teus dispositivos",
-        texto: "Vês os dispositivos registados e podes desactivar qualquer um. Há um número máximo de dispositivos; se chegares ao limite, desactiva um para activar outro." },
+      { titulo: "Escolhe o que queres receber",
+        texto: "Em Definições, na secção Notificações, liga o Lembrete diário e as Novidades e promoções, conforme preferires. Podes mudar quando quiseres." },
+      { titulo: "Toca em «Permitir notificações»",
+        texto: "Em baixo, toca em «Permitir notificações». O telemóvel vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas no botão." },
       { titulo: "No iPhone",
-        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e activa as notificações." },
+        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: abre a Klaco no Safari, toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone, vai a Definições e toca em «Permitir notificações»." },
+      { titulo: "Se tocaste em «Não permitir»",
+        texto: "O telemóvel deixa de perguntar. Para voltares a receber, abre as definições do site no navegador e permite as notificações da Klaco. Depois volta a Definições e toca em «Permitir notificações»." },
+      { titulo: "Mais opções",
+        texto: "Depois de permitires, em «Mais opções» podes escolher outros avisos (alertas, objectivos, subscrição, pagamentos e convites), ver os teus dispositivos e desactivar qualquer um. A escolha vale para todos os teus dispositivos." },
       { titulo: "Privacidade",
-        texto: "As notificações Push não mostram valores nem dados financeiros: só avisam que tens algo novo. Ao tocar, abres a Klaco e vês os detalhes dentro da app, com a tua conta." },
+        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros: só dizem que tens algo novo. Ao tocares, abres a Klaco e vês os detalhes lá dentro, com a tua conta." },
       { titulo: "Desactivar",
-        texto: "Podes desactivar só este dispositivo ou todas as notificações Push de uma vez. As notificações dentro da Klaco (o sino) continuam a funcionar." },
+        texto: "Toca em «Desactivar neste dispositivo» para parar só neste telemóvel, ou em «Mais opções» para desactivar em todos. As notificações dentro da Klaco (o sino) continuam a funcionar." },
     ],
   },
   {
