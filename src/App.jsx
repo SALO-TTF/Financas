@@ -782,6 +782,7 @@ function interpretarPedido(r) {
   if (res === "aguardar_processamento") return { tipo: "aguardar", pedido, mensagem };
   if (res === "pedido_encerrado") return { tipo: "encerrado", pedido, mensagem };
   // «Sem pedido» só vale quando o servidor o diz de forma explícita. Uma resposta sem pedido NÃO prova que não existe pagamento.
+  if (r.ok && d.sucesso === true && res === "sem_pagamento_pendente" && d.modo === "actual" && d.pedido === null && Array.isArray(d.pedidos) && d.pedidos.length === 0 && d.quantidade === 0) return { tipo: "sem_pedido", pedido: null, mensagem };
   if (res === "sem_pedido" || res === "sem_pedido_activo") return { tipo: "sem_pedido", pedido: null, mensagem };
   // Consulta que devolve um pedido: só com estado conhecido; um estado desconhecido é inconclusivo.
   if (r.ok && d.sucesso !== false && pedido) return ESTADO_PAGAMENTO[pedido.estado] ? { tipo: "referencia", pedido, mensagem, resultado: res || null } : { tipo: "incerto", pedido: null, mensagem };
