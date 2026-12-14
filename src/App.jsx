@@ -3341,7 +3341,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const [msg, setMsg] = useState(null);
   const [dialogo, setDialogo] = useState(null);         // { tipo: "dispositivo" | "global" | "este" | "canais", ... }
   const [escolha, setEscolha] = useState({ email: false, web_push: false });
-  const [mais, setMais] = useState(false);              // «Mais opções»: dispositivos e desactivar em todos
   // Ciclo de vida compatível com React.StrictMode: o efeito repõe true na montagem e põe false na limpeza.
   const vivo = useRef(true);
   const geracao = useRef(0);       // só a última leitura (desta montagem e sessão) altera o estado
@@ -3469,7 +3468,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
         }
         await descartar();                                              // recusa definitiva
         const lim = r.codigo && /limite/i.test(String(r.codigo));
-        return { erro: lim ? "Atingiste o número máximo de dispositivos. Desactiva um para activar este." : "Não foi possível registar este dispositivo. Tenta de novo." };
+        return { erro: lim ? "Atingiste o número máximo de dispositivos. Contacta o suporte para gerir os dispositivos." : "Não foi possível registar este dispositivo. Tenta de novo." };
       }, { estrito: true });
       if (resultado && resultado.ocupadoOutroSeparador) return aviso({ tipo: "erro", texto: "Há outra operação de notificações em curso noutro separador. Aguarda um momento e tenta de novo." });
       if (!resultado || resultado.fim || !valida()) return;
@@ -3523,7 +3522,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const permitirTelemovel = () => {
     if (bloq.current) return;
     if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
-    if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Desactiva um para activar este.` }); return; }
+    if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Contacta o suporte para gerir os dispositivos.` }); return; }
     if (!versaoWp) { setMsg({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." }); return; }
     activar({ diarias: prefs.diarias, novidades: prefs.novidades, consentimentos: { web_push: { versao: versaoWp, diarias: prefs.diarias || prefs.canais.web_push.diarias, novidades: prefs.novidades || prefs.canais.web_push.novidades } } });
   };
@@ -3586,7 +3585,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
 
   const iosPorInstalar = wpEIos() && !wpInstalada();
   const podeActivar = fase === "ok" && disponivel && suportado && !!chave && !iosPorInstalar;
-  const algoParaGerir = fase === "ok" && activos.length > 0;
   const caixa = (txt, cor = "#BDB3A0") => <div style={{ padding: "12px 14px", fontSize: "0.82em", lineHeight: 1.5, color: cor, borderBottom: "1px solid #1A1A1A" }}>{txt}</div>;
   const rotuloDisp = (d) => {
     const nome = [d.nome, d.rotulo, d.dispositivo, d.etiqueta].find(x => typeof x === "string" && x.trim());
@@ -3603,7 +3601,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const algumLigado = !!(prefs && (prefs.diarias || prefs.novidades));
   const mostrarPermitir = podeActivar && pronto && algumLigado && !local.indef && !esteActivo && permissao !== "denied";
   const introTel = fase === "ok" && pronto && algumLigado && disponivel && !esteActivo && (suportado || iosPorInstalar);
-  const haBloco = prefsFase !== "ok" || !pronto || fase !== "ok" || introTel || esteActivo || algoParaGerir || local.indef || (disponivel && onGuia) || (disponivel && !suportado && !iosPorInstalar);
+  const haBloco = prefsFase !== "ok" || !pronto || fase !== "ok" || introTel || local.indef || !!msg || (disponivel && !suportado && !iosPorInstalar);
   const optCanal = (c, rot, sub, desactivado) => (
     <button key={c} disabled={desactivado} onClick={() => setEscolha(e => ({ ...e, [c]: !e[c] }))} aria-pressed={!!escolha[c]}
       style={{ width: "100%", display: "flex", alignItems: "center", gap: 14, background: escolha[c] ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${escolha[c] ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 14, padding: "14px 16px", cursor: desactivado ? "default" : "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 10, opacity: desactivado ? 0.55 : 1 }}>
@@ -3639,27 +3637,9 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
       {mostrarPermitir && (
         <LinhaConfig icone="phone" titulo="Permitir notificações"
           sub={ocupado === "activar" ? "A activar…" : noLimite ? `Limite de ${max} dispositivos atingido` : "Toca para receber neste telemóvel"}
-          onClick={permitirTelemovel} ultimo={!(algoParaGerir || (disponivel && onGuia))} />
+          onClick={permitirTelemovel} ultimo={!msg} />
       )}
-      {fase === "ok" && esteActivo && caixa("Notificações activas neste telemóvel.", "#22C55E")}
-      {fase === "ok" && esteActivo && (
-        <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar neste dispositivo" sub="Deixas de receber neste telemóvel" onClick={() => !bloq.current && setDialogo({ tipo: "este" })} />
-      )}
-      {msg && !(msg.tipo === "ok" && esteActivo) && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
-      {algoParaGerir && (
-        <LinhaConfig icone="list" titulo="Mais opções" sub={mais ? "Esconder" : "Dispositivos e desactivar em todos"} onClick={() => setMais(v => !v)} ultimo={!mais && !(disponivel && onGuia)} />
-      )}
-      {algoParaGerir && mais && (
-        <>
-          {activos.map((d, i) => (
-            <LinhaConfig key={String(wpIdDispositivo(d)) + i} icone="phone" titulo={rotuloDisp(d)} sub={subDisp(d)} onClick={() => !bloq.current && setDialogo({ tipo: "dispositivo", dispositivo: d })} />
-          ))}
-          <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar em todos os dispositivos" sub="Deixas de receber no telemóvel em todos" onClick={() => !bloq.current && setDialogo({ tipo: "global" })} ultimo={!(disponivel && onGuia)} />
-        </>
-      )}
-      {fase === "ok" && disponivel && onGuia && (
-        <LinhaConfig icone="bulb" titulo="Como receber notificações" sub="Passo a passo" onClick={onGuia} ultimo />
-      )}
+      {msg && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
 
       {dialogo && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 200, animation: "slideUp 0.25s ease" }}>
@@ -4453,8 +4433,8 @@ const GUIAS = [
   },
   {
     // Só se abre à mão (Definições → Notificações, ou Guias): disponível quando o servidor tem o Web Push disponível.
-    id: "notificacoes", versao: 1, funcionalidade: "notificacoes", ecra: "settings", requer: "web-push", semAuto: true,
-    titulo: "Como funcionam as notificações",
+    id: "notificacoes", versao: 2, funcionalidade: "notificacoes", ecra: "settings", semAuto: true,
+    titulo: "Como receber notificações",
     descricao: "Dois interruptores e a tua autorização, canal a canal.",
     passos: [
       { titulo: "Dois interruptores",
@@ -4474,7 +4454,7 @@ const GUIAS = [
       { titulo: "Comunicações essenciais",
         texto: "Os avisos essenciais sobre a tua conta e a tua segurança não dependem destes dois interruptores." },
       { titulo: "Privacidade e como parar",
-        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros. Para parar, desliga o interruptor, ou toca em «Desactivar neste dispositivo». As notificações dentro da Klaco (o sino) continuam a funcionar." },
+        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros. Para parar os avisos opcionais dessa categoria em todos os dispositivos, desliga o respectivo interruptor. As notificações dentro da Klaco (o sino) continuam a funcionar." },
     ],
   },
   {
