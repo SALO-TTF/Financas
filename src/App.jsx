@@ -504,19 +504,6 @@ async function estadoTermos() {
   } catch (e) { console.error("termos_estado:", e); return null; }
 }
 
-// ── Lembrete diário (notificação INTERNA, na lista de notificações da app) ────
-// O servidor confirma o consentimento (dados.notifLembrete), usa a data de Africa/Luanda e a
-// chave_evento "lembrete_diario:AAAA-MM-DD" para nunca duplicar. Não é uma notificação push.
-// (SQL em supabase/sql-para-revisao/20261116090100_lembrete_diario.sql — executar manualmente.)
-async function registarLembreteDiario(valor) {
-  try {
-    const { data, error } = await supabase.rpc("registar_lembrete_diario", { p_valor: valor });
-    if (error) { console.error("registar_lembrete_diario:", error.message); return null; }
-    // «gerido_pelo_novo_motor» é uma resposta normal: o lembrete passa a ser criado pelo motor (gerar-lembretes), não aqui.
-    return data || null;
-  } catch (e) { console.error("registar_lembrete_diario:", e); return null; }
-}
-
 // ══ Pagamentos BAI Paga, condição de acesso e convites (contratos do backend; nada aqui decide acesso) ═══════════
 // O frontend só PEDE e MOSTRA. Referências, valores, estados, confirmações, recompensas e acesso vêm do servidor.
 // As funções internas (webhook, reconciliação, bai_paga_*) nunca são chamadas daqui. Sem service_role nem segredos.
@@ -562,15 +549,6 @@ async function chamarRpc(nome, args) {
 // O backend gere dispositivos, consentimento e envio; a app só activa/desactiva e regista este navegador.
 // As preferências Push vivem SÓ nas RPCs próprias (nunca em perfis.dados). Os metadados locais (a quem pertence a
 // subscrição deste navegador) ficam em localStorage associados ao utilizador autenticado.
-const WP_CATEGORIAS = [
-  ["lembretes", "Lembretes", "Lembrete diário da Klaco"],
-  ["alertas_financeiros", "Alertas", "Avisos importantes sobre o teu dia a dia"],
-  ["objectivos", "Objectivos", "Novidades sobre os teus objectivos"],
-  ["subscricoes", "Subscrição", "Teste grátis e acesso à Klaco"],
-  ["pagamentos", "Pagamentos", "Estado dos teus pagamentos"],
-  ["convites", "Convites", "Convites e recompensas"],
-  ["novidades", "Novidades", "Novidades e promoções da Klaco"],
-];
 const WP_CHAVE_DONO = "klaco_webpush_dono";
 const WP_CHAVE_PEND = (uid) => `klaco_webpush_pend:${uid}`;
 const wpVapid = () => process.env.REACT_APP_VAPID_PUBLIC_KEY || "";
@@ -720,28 +698,6 @@ async function wpRpc(nome, args, uidEsperado) {
   if (!d || d.ok !== true) return { ok: false, rede: !d, codigo: (d && d.codigo) || null, dados: d || null, uid };
   return { ok: true, dados: d, uid };
 }
-// A resposta de klaco_notificacoes_consultar_preferencias traz vários canais: usa-se só o «web_push».
-function wpCanalWebPush(d) {
-  const ver = (x, nivel) => {
-    if (!x || typeof x !== "object" || nivel > 3) return null;
-    if (Array.isArray(x)) { for (const it of x) { const f = ver(it, nivel + 1); if (f) return f; } return null; }
-    if (x.canal === "web_push") return x;
-    if (x.web_push && typeof x.web_push === "object") return x.web_push;
-    for (const k of Object.keys(x)) { if (x[k] && typeof x[k] === "object") { const f = ver(x[k], nivel + 1); if (f) return f; } }
-    return null;
-  };
-  return ver(d, 0);
-}
-// As sete categorias, venham dentro de «categorias» (objecto ou JSON em texto) ou directamente no objecto do canal.
-// Só um valor === true conta como activa; o que falta conta como desactivada.
-function wpCategoriasDoCanal(c) {
-  if (!c || typeof c !== "object") return {};
-  let cat = c.categorias;
-  if (typeof cat === "string") { try { cat = JSON.parse(cat); } catch (e) { cat = null; } }
-  if (cat && typeof cat === "object" && !Array.isArray(cat)) return cat;
-  return Object.fromEntries(WP_CATEGORIAS.filter(([k]) => typeof c[k] === "boolean").map(([k]) => [k, c[k]]));
-}
-const wpCategoriasCompletas = (parcial) => Object.fromEntries(WP_CATEGORIAS.map(([k]) => [k, !!(parcial && parcial[k] === true)]));
 const wpIdDispositivo = (d) => (d && (d.id !== undefined ? d.id : d.dispositivo_id !== undefined ? d.dispositivo_id : null));
 const wpMesmoId = (a, b) => a != null && b != null && String(a) === String(b);
 // Antes de terminar a sessão: desactiva ESTE dispositivo no servidor (sem revogar as preferências) e cancela a
@@ -825,8 +781,11 @@ function interpretarPedido(r) {
   if (res === "pagamento_ja_confirmado") return { tipo: "pago", pedido, mensagem };
   if (res === "aguardar_processamento") return { tipo: "aguardar", pedido, mensagem };
   if (res === "pedido_encerrado") return { tipo: "encerrado", pedido, mensagem };
-  if (r.ok && d.sucesso !== false && pedido) return { tipo: "referencia", pedido, mensagem, resultado: res || null }; // consulta
-  if (r.ok && d.sucesso !== false) return { tipo: "sem_pedido", pedido: null, mensagem };
+  // «Sem pedido» só vale quando o servidor o diz de forma explícita. Uma resposta sem pedido NÃO prova que não existe pagamento.
+  if (res === "sem_pedido" || res === "sem_pedido_activo") return { tipo: "sem_pedido", pedido: null, mensagem };
+  // Consulta que devolve um pedido: só com estado conhecido; um estado desconhecido é inconclusivo.
+  if (r.ok && d.sucesso !== false && pedido) return ESTADO_PAGAMENTO[pedido.estado] ? { tipo: "referencia", pedido, mensagem, resultado: res || null } : { tipo: "incerto", pedido: null, mensagem };
+  if (r.ok && d.sucesso !== false) return { tipo: "incerto", pedido: null, mensagem };    // resposta sem pedido nem resultado explícito: inconclusiva
   return { tipo: "erro", pedido, mensagem };
 }
 
@@ -838,6 +797,67 @@ const acessoConsultar = async () => {
   if (d && CONDICOES_ACESSO.includes(d.condicao)) return { estado: "ok", dados: d, uid: r.uid };
   return { estado: "erro", dados: null, uid: r.uid };
 };
+// ── Segurança do PIN e da conta (RPCs klaco_pin_* e Edge Function klaco-seguranca, versão delete-09.0) ──────────────
+// O PIN novo nunca é guardado em perfis.dados, localStorage, cache nem registos: só vive no estado do ecrã que o recolhe
+// e vai directo para o servidor. Um estado desconhecido NUNCA volta ao PIN antigo.
+const SEG_FUNCAO = "klaco-seguranca";
+const msgSegura = (m) => (typeof m === "string" && m.length > 0 && m.length <= 200 && !/sql|postgres|pgrst|exception|stack|trace|supabase|\brpc\b|undefined|\bnull\b|\bat \S+\.(js|ts)|https?:|token|secret|jwt|[0-9a-f]{8}-[0-9a-f]{4}-/i.test(m)) ? m : null;
+const numOuNulo = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v))) ? null : Number(v);
+const pinEstadoLer = async () => {
+  const r = await chamarRpc("klaco_pin_estado");
+  const d = r.ok ? objetoOuNulo(r.dados) : null;
+  // Resposta incompleta (sem os dois campos principais) não é «sem PIN»: é estado desconhecido.
+  if (d && typeof d.pin_migrado === "boolean" && typeof d.pin_configurado === "boolean") {
+    return { estado: "ok", uid: r.uid, dados: { pin_migrado: d.pin_migrado, pin_configurado: d.pin_configurado, pin_seguro_disponivel: d.pin_seguro_disponivel === true,
+      bloqueado: d.bloqueado === true, bloqueado_ate: typeof d.bloqueado_ate === "string" ? d.bloqueado_ate : null, tentativas_restantes: numOuNulo(d.tentativas_restantes) } };
+  }
+  return { estado: "erro", uid: r.uid, dados: null, rede: !!r.rede };
+};
+// Validação no servidor (contrato de klaco_pin_validar: ok, codigo, tentativas_restantes, bloqueado_ate).
+// Só desbloqueia com ok === true E codigo === "pin_validado". Qualquer outra coisa (erro, resposta incompleta, código desconhecido) mantém bloqueado.
+function pinInterpretar(r) {
+  if (r.semSessao) return { tipo: "sessao", uid: r.uid };
+  if (!r.ok) return { tipo: r.rede ? "rede" : "erro", uid: r.uid };
+  const d = objetoOuNulo(r.dados);
+  if (!d) return { tipo: "erro", uid: r.uid };
+  const info = { bloqueadoAte: typeof d.bloqueado_ate === "string" ? d.bloqueado_ate : null, restantes: numOuNulo(d.tentativas_restantes) };
+  if (d.ok === true && d.codigo === "pin_validado") return { tipo: "ok", uid: r.uid };
+  if (d.codigo === "pin_incorrecto") return { tipo: "errado", ...info, uid: r.uid };
+  if (d.codigo === "pin_bloqueado") return { tipo: "bloqueado", ...info, uid: r.uid };
+  if (d.codigo === "pin_nao_configurado") return { tipo: "nao_configurado", uid: r.uid };
+  if (d.codigo === "pin_seguro_desactivado") return { tipo: "desactivado", uid: r.uid };
+  return { tipo: "erro", uid: r.uid };
+}
+const pinValidarSrv = async (pin) => {
+  if (typeof pin !== "string" || !/^\d{4}$/.test(pin)) return { tipo: "erro" };
+  return pinInterpretar(await chamarRpc("klaco_pin_validar", { p_pin: pin }));
+};
+// Edge Function de segurança: o nome da operação vai em «operacao». tipo: ok | recusa | rede | sessao.
+async function segChamar(operacao, extra) {
+  const r = await chamarEdge(SEG_FUNCAO, { operacao, ...(extra || {}) });
+  if (r.semSessao) return { tipo: "sessao", uid: r.uid, dados: {} };
+  if (r.rede) return { tipo: "rede", uid: r.uid, dados: {} };
+  const d = r.dados || {};
+  const falhou = !r.ok || d.sucesso === false || d.ok === false;
+  return { tipo: falhou ? "recusa" : "ok", dados: d, status: r.status, uid: r.uid, msg: msgSegura(d.mensagem) };
+}
+const idAutorizacao = (d) => (d && (typeof d.autorizacao_id === "string" || typeof d.autorizacao_id === "number") && String(d.autorizacao_id) !== "") ? d.autorizacao_id : null;
+// Disponibilidade das operações de PIN: exige, explicitamente, pin_seguro_disponivel na RPC e, na Edge Function (operação «estado»),
+// ok, edge_activa, pin_seguro_disponivel, recuperacao_activa, recuperacao_email_disponivel e email_verificado, todos a true.
+const segPinDisponivel = (pinEstado, segEstado) => {
+  const d = segEstado && segEstado.tipo === "ok" ? segEstado.dados : null;
+  return !!(pinEstado && pinEstado.pin_seguro_disponivel === true && d && d.ok === true && d.edge_activa === true && d.pin_seguro_disponivel === true
+    && d.recuperacao_activa === true && d.recuperacao_email_disponivel === true && d.email_verificado === true);
+};
+const PEDIDO_ELIMINACAO_LIVRE = [null, undefined, "", "nenhum", "sem_pedido", "cancelado", "expirado"];
+async function autenticacaoRecente(minutos = 10) {
+  const s = await sessaoAtual();
+  const u = s && s.user;
+  const t = u ? Date.parse(u.last_sign_in_at || "") : NaN;
+  return { uid: u ? u.id : null, email: u ? (u.email || null) : null, phone: u ? (u.phone || null) : null, recente: Number.isFinite(t) && (Date.now() - t) < minutos * 60000 };
+}
+const mascarar = (s) => { if (!s) return ""; const [a, b] = String(s).split("@"); return b ? `${a.slice(0, 2)}***@${b}` : `***${String(s).slice(-3)}`; };
+
 // Convites (programa novo, gerado e controlado pelo servidor)
 const REGEX_CODIGO_CONVITE = /^[A-Z0-9]{12}$/;
 const conviteObterCodigo = async () => {
@@ -1436,11 +1456,23 @@ const SUGESTOES = {
 // ── ECRÃ DE PIN ───────────────────────────────────────────────────────────────
 // Serve para DEFINIR (modo "definir") e para ENTRAR (modo "entrar").
 // Protege o acesso neste aparelho — como os apps de finanças (código, não password).
-function PinScreen({ modo, pinCorreto, biometriaAtiva, onDefinir, onEntrar, onEsqueci, onBiometria }) {
+function PinScreen({ modo, pinCorreto, biometriaAtiva, onDefinir, onEntrar, onEsqueci, onBiometria, validar = null, info = null, esqueciRotulo = "Esqueci o meu código" }) {
   const [entrada, setEntrada] = useState("");        // o que está a ser digitado agora
   const [primeiroPin, setPrimeiroPin] = useState(""); // 1º PIN guardado (modo definir)
   const [fase, setFase] = useState("primeiro");       // primeiro | confirmar (só definir)
   const [erro, setErro] = useState("");
+  const [aValidar, setAValidar] = useState(false);   // validação no servidor em curso: sem digitação nem envios duplicados
+  const [, forcar] = useState(0);
+  const vivoPin = useRef(true);
+  useEffect(() => { vivoPin.current = true; return () => { vivoPin.current = false; }; }, []);
+  // Bloqueio imposto pelo servidor (5 tentativas → 15 minutos): o teclado só se desliga enquanto o servidor diz que está bloqueado.
+  const bloqueadoAteMs = info && info.bloqueadoAte ? Date.parse(info.bloqueadoAte) : NaN;
+  const bloqueioActivo = !!(info && info.bloqueado && (!Number.isFinite(bloqueadoAteMs) || bloqueadoAteMs > Date.now()));
+  useEffect(() => {
+    if (!bloqueioActivo || !Number.isFinite(bloqueadoAteMs)) return;
+    const t = setTimeout(() => forcar(n => n + 1), Math.max(500, bloqueadoAteMs - Date.now() + 500));
+    return () => clearTimeout(t);
+  }, [bloqueioActivo, bloqueadoAteMs]);
   // Refs espelham o estado atual — evitam closure desatualizado no setTimeout
   const faseRef = useRef(fase);
   const primeiroPinRef = useRef(primeiroPin);
@@ -1448,7 +1480,7 @@ function PinScreen({ modo, pinCorreto, biometriaAtiva, onDefinir, onEntrar, onEs
   useEffect(() => { primeiroPinRef.current = primeiroPin; }, [primeiroPin]);
 
   const premir = (d) => {
-    if (entrada.length >= 4) return;
+    if (entrada.length >= 4 || aValidar || bloqueioActivo) return;
     setErro("");
     const novo = entrada + d;
     setEntrada(novo);
@@ -1477,6 +1509,15 @@ function PinScreen({ modo, pinCorreto, biometriaAtiva, onDefinir, onEntrar, onEs
           setEntrada("");
         }
       }
+    } else if (validar) {
+      // modo entrar com validação no servidor (utilizadores migrados): nunca se compara com o PIN antigo
+      setAValidar(true);
+      validar(valor).then((r) => {
+        if (!vivoPin.current) return;
+        setAValidar(false); setEntrada("");
+        if (r && r.tipo === "ok") { onEntrar(); return; }
+        setErro(r && r.msg ? r.msg : "Código errado. Tenta de novo.");
+      }).catch(() => { if (vivoPin.current) { setAValidar(false); setEntrada(""); setErro("Não foi possível validar o código. Tenta de novo."); } });
     } else {
       // modo entrar
       if (valor === pinCorreto) {
@@ -1511,7 +1552,9 @@ function PinScreen({ modo, pinCorreto, biometriaAtiva, onDefinir, onEntrar, onEs
           ))}
         </div>
 
-        {erro && <div style={{ color: "#EF4444", fontSize: "0.82em", marginBottom: 16 }}>{erro}</div>}
+        {bloqueioActivo && <div role="alert" style={{ color: "#F59E0B", fontSize: "0.84em", marginBottom: 16, lineHeight: 1.5 }}>Demasiadas tentativas. {Number.isFinite(bloqueadoAteMs) ? `Tenta de novo depois das ${fmtDataHoraLuanda(info.bloqueadoAte)}.` : "Tenta de novo mais tarde."}</div>}
+        {!bloqueioActivo && erro && <div style={{ color: "#EF4444", fontSize: "0.82em", marginBottom: 16 }}>{erro}</div>}
+        {!bloqueioActivo && info && Number.isFinite(info.restantes) && info.restantes < 5 && <div style={{ color: "#8A8070", fontSize: "0.78em", marginBottom: 12 }}>Tentativas restantes: {info.restantes}</div>}
 
         {/* Teclado numérico */}
         <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, maxWidth: 260, margin: "0 auto" }}>
@@ -1539,9 +1582,633 @@ function PinScreen({ modo, pinCorreto, biometriaAtiva, onDefinir, onEntrar, onEs
         {modo === "entrar" && (
           <button onClick={onEsqueci}
             style={{ marginTop: 24, background: "transparent", border: "none", color: "#8A8070", fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit" }}>
-            Esqueci o meu código
+            {esqueciRotulo}
           </button>
         )}
+      </div>
+    </div>
+  );
+}
+
+// ── Estado do PIN por confirmar (a carregar ou erro): nunca se usa o PIN antigo sem o estado confirmado ─────────────
+function PinEstadoScreen({ erro, onTentar, onSair }) {
+  return (
+    <div style={S.setup}>
+      <div style={{ ...S.setupCard, textAlign: "center" }}>
+        <div style={{ marginBottom: 8 }}><Sol size={44} /></div>
+        {!erro ? <div style={{ color: "#A09880", fontSize: "0.9em" }}>A verificar a segurança da tua conta…</div> : (
+          <>
+            <div style={{ ...S.logo, fontSize: "1.05em", marginBottom: 8 }}>Não foi possível verificar o teu código</div>
+            <p style={{ color: "#A09880", fontSize: "0.86em", marginBottom: 18, lineHeight: 1.5 }}>Verifica a ligação e tenta de novo. Por segurança, não abrimos a Klaco sem confirmar o estado do teu código.</p>
+            <button onClick={onTentar} style={{ ...S.btn, marginBottom: 10 }}>Tentar de novo</button>
+            <button onClick={onSair} style={{ width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit" }}>Sair da conta</button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Configurar, alterar ou recuperar o código (PIN) — Edge Function klaco-seguranca ─────────────────────────────────
+// Fluxo: disponibilidade → iniciar (e-mail) → solicitar_otp → redefinir_pin. Sucesso só com ok:true, codigo "pin_actualizado" e
+// autorizacao_consumida:true. OTP de exactamente 8 dígitos e PIN de exactamente 4, sempre como texto. Sem SMS.
+// Uma autorização nunca é reutilizada para emitir de novo um OTP: para novo código cancela-se a anterior e cria-se outra.
+const TEXTOS_PIN = {
+  configurar_pin: { titulo: "Define o teu código", intro: "Para proteger o teu acesso, vamos enviar um código de 8 dígitos para o e-mail da tua conta." },
+  alterar_pin: { titulo: "Alterar o teu código", intro: "Por segurança, confirmamos com um código de 8 dígitos enviado para o e-mail da tua conta." },
+  recuperar_pin: { titulo: "Recuperar o teu código", intro: "Vamos enviar um código de 8 dígitos para o e-mail da tua conta para definires um código novo." },
+};
+// Re-renderiza quando passa a hora indicada pelo servidor (ex.: disponivel_em). Devolve true enquanto ainda falta esperar.
+function useEspera(iso) {
+  const [, f] = useState(0);
+  const t = iso ? Date.parse(iso) : NaN;
+  const activo = Number.isFinite(t) && t > Date.now();
+  useEffect(() => {
+    if (!activo) return;
+    const id = setTimeout(() => f(n => n + 1), Math.max(300, t - Date.now() + 300));
+    return () => clearTimeout(id);
+  }, [iso, activo, t]);
+  return activo;
+}
+// Chama onExpira quando passa a hora «expira_em» indicada pelo servidor (a autorização deixa de servir).
+function useExpiracao(iso, activo, onExpira) {
+  const cb = useRef(onExpira); cb.current = onExpira;
+  useEffect(() => {
+    const t = iso ? Date.parse(iso) : NaN;
+    if (!activo || !Number.isFinite(t)) return;
+    const id = setTimeout(() => cb.current(), Math.max(0, t - Date.now()));
+    return () => clearTimeout(id);
+  }, [iso, activo]);
+}
+const segCodigo = (r) => (r && r.dados && typeof r.dados.codigo === "string") ? r.dados.codigo : null;
+const segSemResposta = (r) => r.tipo === "rede" || r.tipo === "sessao" || (r.tipo === "recusa" && (!r.status || r.status >= 500));   // resultado desconhecido
+function PinSeguroScreen({ finalidade, uid, onConcluido, onFechar, onSair, onGuia }) {
+  const [fase, setFase] = useState("verificar");     // verificar | indisponivel | intro | codigo | feito
+  const [aviso, setAviso] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  const [autorizacao, setAutorizacao] = useState(null);
+  const [otp, setOtp] = useState("");
+  const [novo, setNovo] = useState("");
+  const [conf, setConf] = useState("");
+  const [info, setInfo] = useState({ expira: null, disponivel: null, restantes: null });
+  const vivo = useRef(true);
+  const emVoo = useRef(false);
+  const autRef = useRef(null); autRef.current = autorizacao;
+  const otpEmitido = useRef(false);               // já se pediu (ou pode ter sido emitido) um OTP nesta autorização
+  const feitoRef = useRef(false);
+  const aguardar = useEspera(info.disponivel);
+  const txt = TEXTOS_PIN[finalidade] || TEXTOS_PIN.alterar_pin;
+  const valido = (r) => vivo.current && (!r.uid || r.uid === uid);
+  useEffect(() => {
+    vivo.current = true;
+    return () => {
+      vivo.current = false;
+      // Autorização aberta e não consumida: cancela-se uma única vez, sem esperar resposta.
+      if (autRef.current != null && !feitoRef.current) segChamar("cancelar", { autorizacao_id: autRef.current }).catch(() => {});
+    };
+  }, []);
+  useEffect(() => {
+    (async () => {
+      const [pe, se] = await Promise.all([pinEstadoLer(), segChamar("estado")]);
+      if (!vivo.current || (pe.uid && pe.uid !== uid)) return;
+      if (pe.estado !== "ok") { setAviso("Não foi possível verificar o estado do teu código. Tenta de novo."); setFase("indisponivel"); return; }
+      const configurado = pe.dados.pin_configurado;
+      const coerente = finalidade === "configurar_pin" ? !configurado : configurado;
+      if (!segPinDisponivel(pe.dados, se) || !coerente) { setAviso("Esta opção não está disponível neste momento."); setFase("indisponivel"); return; }
+      setFase("intro");
+    })();
+    // eslint-disable-next-line
+  }, []);
+  const mensagem = (r, geral) => (r.tipo === "rede" ? "Sem ligação ao servidor. Verifica a ligação e tenta de novo." : r.tipo === "sessao" ? "A tua sessão terminou. Entra de novo." : (r.msg || geral));
+  const guardarInfo = (d) => setInfo(prev => ({
+    expira: typeof (d && d.expira_em) === "string" ? d.expira_em : prev.expira,
+    disponivel: typeof (d && d.disponivel_em) === "string" ? d.disponivel_em : prev.disponivel,
+    restantes: numOuNulo(d && d.tentativas_restantes) !== null ? numOuNulo(d.tentativas_restantes) : prev.restantes,
+  }));
+  // Pede o código por e-mail. Com um OTP já emitido (ou de resultado desconhecido) cancela a autorização e cria outra.
+  const enviarCodigo = async () => {
+    if (emVoo.current) return;
+    if (aguardar) return;
+    emVoo.current = true; setOcupado(true); setAviso(null);
+    try {
+      let id = autRef.current;
+      if (id != null && otpEmitido.current) {
+        await segChamar("cancelar", { autorizacao_id: id }).catch(() => {});
+        id = null; setAutorizacao(null); autRef.current = null; otpEmitido.current = false; setOtp("");
+      }
+      if (id == null) {
+        const r = await segChamar("iniciar", { finalidade, metodo: "email" });
+        if (!valido(r)) return;
+        id = r.tipo === "ok" ? idAutorizacao(r.dados) : null;
+        if (id == null) { guardarInfo(r.dados); setAviso(mensagem(r, "Não foi possível iniciar o pedido. Tenta de novo.")); return; }
+        setAutorizacao(id); autRef.current = id;
+      }
+      const o = await segChamar("solicitar_otp", { autorizacao_id: id });
+      if (!valido(o)) return;
+      if (o.tipo === "ok") { otpEmitido.current = true; guardarInfo(o.dados); setOtp(""); setFase("codigo"); return; }
+      guardarInfo(o.dados);
+      otpEmitido.current = true;                                  // uma autorização só permite uma emissão: após falha a próxima tentativa usa autorização nova
+      setAviso(mensagem(o, "Não foi possível enviar o código. Tenta de novo daqui a pouco."));
+    } finally { emVoo.current = false; if (vivo.current) setOcupado(false); }
+  };
+  // A autorização terminou, expirou ou foi invalidada: limpam-se o identificador e o OTP.
+  const limparAutorizacao = (aviso) => {
+    if (autRef.current != null && !feitoRef.current) segChamar("cancelar", { autorizacao_id: autRef.current }).catch(() => {});   // quando possível
+    setAutorizacao(null); autRef.current = null; otpEmitido.current = false; setOtp(""); setInfo(prev => ({ ...prev, expira: null, restantes: null }));
+    if (aviso) setAviso(aviso);
+  };
+  useExpiracao(info.expira, autorizacao != null && fase === "codigo", () => { if (!emVoo.current) { limparAutorizacao("O código expirou. Pede um código novo."); setFase("intro"); } });
+  const redefinir = async () => {
+    if (emVoo.current) return;
+    if (!/^\d{8}$/.test(otp)) return setAviso("Escreve o código de 8 dígitos que recebeste no e-mail.");
+    if (!/^\d{4}$/.test(novo)) return setAviso("O teu código novo tem 4 dígitos.");
+    if (novo !== conf) return setAviso("Os dois códigos novos não coincidem.");
+    emVoo.current = true; setOcupado(true); setAviso(null);
+    try {
+      const r = await segChamar("redefinir_pin", { autorizacao_id: autRef.current, otp: String(otp), novo_pin: String(novo), confirmar_pin: String(conf) });
+      if (!valido(r)) return;
+      setNovo(""); setConf("");                                  // o PIN novo não fica em memória do ecrã depois do pedido
+      const d = r.dados || {};
+      if (r.tipo === "ok" && d.ok === true && d.codigo === "pin_actualizado" && d.autorizacao_consumida === true) {
+        feitoRef.current = true; limparAutorizacao(null); setFase("feito");
+        await onConcluido();                                      // volta a consultar klaco_pin_estado(): a migração só vale depois de confirmada pelo servidor
+        return;
+      }
+      guardarInfo(d);
+      const cod = segCodigo(r);
+      if (cod === "otp_incorrecto" && !(numOuNulo(d.tentativas_restantes) === 0)) {   // a autorização mantém-se enquanto houver tentativas
+        setAviso("Código do e-mail incorrecto. Confirma e tenta de novo." + (numOuNulo(d.tentativas_restantes) !== null ? ` Tentativas restantes: ${numOuNulo(d.tentativas_restantes)}.` : "")); return;
+      }
+      if (cod === "limite_tentativas" || cod === "otp_incorrecto") {   // autorização bloqueada: tem de se recomeçar com código novo
+        limparAutorizacao("Demasiadas tentativas. Pede um código novo."); setFase("intro"); return;
+      }
+      if (r.tipo === "ok" || segSemResposta(r) || cod === "resultado_nao_confirmado") {
+        feitoRef.current = true;
+        autRef.current = null; otpEmitido.current = false;
+        setAutorizacao(null); setOtp(""); setNovo(""); setConf("");
+        setInfo(prev => ({ ...prev, expira: null, restantes: null }));
+        setAviso("Não conseguimos confirmar a alteração. Por segurança, não repitas a operação. Volta a abrir esta opção para verificar o estado do teu código.");
+        setFase("indisponivel"); return;
+      }
+      limparAutorizacao(mensagem(r, "Código inválido ou expirado. Pede um código novo.")); setFase("intro");   // recusa definitiva: a autorização deixa de servir
+    } finally { emVoo.current = false; if (vivo.current) setOcupado(false); }
+  };
+  const campo = { ...S.input, textAlign: "center", letterSpacing: "0.3em", fontSize: "1.2em" };
+  const caixaAviso = aviso && <div role="alert" style={{ color: "#EF4444", fontSize: "0.84em", marginBottom: 12, lineHeight: 1.5 }}>{aviso}</div>;
+  return (
+    <div style={S.setup}>
+      <div style={S.setupCard}>
+        <div style={{ ...S.logo, fontSize: "1.1em", marginBottom: 10 }}>{txt.titulo}</div>
+        {fase === "verificar" && <div style={{ color: "#A09880", fontSize: "0.9em" }}>A verificar…</div>}
+        {fase === "indisponivel" && (
+          <>
+            <p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.5, marginBottom: 16 }}>{aviso || "Esta opção não está disponível neste momento."}</p>
+            {onFechar && <button onClick={onFechar} style={S.btn}>Voltar</button>}
+          </>
+        )}
+        {fase === "intro" && (
+          <>
+            <p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 16 }}>{txt.intro}</p>
+            {caixaAviso}
+            <button onClick={enviarCodigo} disabled={ocupado || aguardar} style={{ ...S.btn, opacity: (ocupado || aguardar) ? 0.6 : 1, marginBottom: 10 }}>{ocupado ? "A enviar…" : aguardar ? `Disponível às ${fmtDataHoraLuanda(info.disponivel)}` : "Enviar código por e-mail"}</button>
+          </>
+        )}
+        {fase === "codigo" && (
+          <>
+            <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.5, marginBottom: 14 }}>Escreve o código que enviámos para o teu e-mail{info.expira ? ` (válido até ${fmtDataHoraLuanda(info.expira)})` : ""} e escolhe o teu código novo de 4 dígitos.</p>
+            <div style={S.field}><label style={S.label}>CÓDIGO DO E-MAIL (8 DÍGITOS)</label>
+              <input value={otp} onChange={e => setOtp(e.target.value.replace(/\D/g, "").slice(0, 8))} inputMode="numeric" autoComplete="one-time-code" maxLength={8} style={campo} /></div>
+            <div style={S.field}><label style={S.label}>CÓDIGO NOVO (4 DÍGITOS)</label>
+              <input value={novo} onChange={e => setNovo(e.target.value.replace(/\D/g, "").slice(0, 4))} type="password" inputMode="numeric" autoComplete="off" maxLength={4} style={campo} /></div>
+            <div style={S.field}><label style={S.label}>CONFIRMA O CÓDIGO NOVO</label>
+              <input value={conf} onChange={e => setConf(e.target.value.replace(/\D/g, "").slice(0, 4))} type="password" inputMode="numeric" autoComplete="off" maxLength={4} style={campo} /></div>
+            {info.restantes !== null && <div style={{ color: "#8A8070", fontSize: "0.78em", marginBottom: 10 }}>Tentativas restantes: {info.restantes}</div>}
+            {caixaAviso}
+            <button onClick={redefinir} disabled={ocupado} style={{ ...S.btn, opacity: ocupado ? 0.6 : 1, marginBottom: 10 }}>{ocupado ? "A guardar…" : "Guardar código novo"}</button>
+            <button onClick={enviarCodigo} disabled={ocupado || aguardar} style={{ width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "13px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.9em", cursor: (ocupado || aguardar) ? "default" : "pointer", fontFamily: "inherit", marginBottom: 10, opacity: (ocupado || aguardar) ? 0.5 : 1 }}>{aguardar ? `Novo código disponível às ${fmtDataHoraLuanda(info.disponivel)}` : "Enviar outro código"}</button>
+          </>
+        )}
+        {fase === "feito" && (
+          <>
+            <p style={{ color: "#22C55E", fontSize: "0.95em", fontWeight: 700, lineHeight: 1.5, marginBottom: 12 }}>O teu código foi guardado.</p>
+            {onFechar && <button onClick={onFechar} style={S.btn}>Concluir</button>}
+          </>
+        )}
+        {onGuia && fase !== "feito" && <button onClick={onGuia} style={{ background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.84em", cursor: "pointer", fontFamily: "inherit", padding: "6px 0", display: "block" }}>Como funciona</button>}
+        {fase !== "feito" && (onFechar || onSair) && (
+          <button onClick={onFechar || onSair} disabled={ocupado} style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.86em", cursor: "pointer", fontFamily: "inherit", marginTop: 6, padding: 6 }}>{onFechar ? "Cancelar" : "Sair da conta"}</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Eliminar conta (definitivo) — Edge Function klaco-seguranca ───────────────────────────────────────────────────
+// Operações: estado → iniciar_eliminacao → solicitar_otp → confirmar_eliminacao. Só se confirma com ok:true, codigo "conta_eliminada" e
+// conta_eliminada:true. Nunca se repete automaticamente uma operação de resultado desconhecido; pedidos pendentes, em processamento
+// ou em análise e resultados incertos bloqueiam novas tentativas até o estado ser confirmado. A autorização fica ligada à sessão que a iniciou.
+const SEG_INCONCLUSIVOS = ["pedido_requer_analise", "eliminacao_resultado_incerto", "resultado_nao_confirmado"];
+async function sessaoIdAtual() {
+  try {
+    const s = await sessaoAtual();
+    const t = s && s.access_token;
+    const pl = JSON.parse(atob(String(t).split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return pl && pl.session_id ? String(pl.session_id) : null;
+  } catch (e) { return null; }
+}
+function EliminarContaScreen({ uid, onVoltar, onEliminada, onGuia }) {
+  const [fase, setFase] = useState("carregar");   // carregar | info | reautenticar | codigo | inconclusivo | sessao_terminada | feito
+  const [est, setEst] = useState(null);           // estado interpretado
+  const [erroEstado, setErroEstado] = useState(false);
+  const [aceita, setAceita] = useState(false);
+  const [aviso, setAviso] = useState(null);
+  const [ocupado, setOcupado] = useState(false);
+  const [autorizacao, setAutorizacao] = useState(null);
+  const [otp, setOtp] = useState("");
+  const [info, setInfo] = useState({ expira: null, disponivel: null, restantes: null });
+  const [reCodigo, setReCodigo] = useState("");
+  const [reEnviado, setReEnviado] = useState(false);
+  const [conta, setConta] = useState({ email: null, phone: null });
+  const vivo = useRef(true);
+  const emVoo = useRef(false);
+  const autRef = useRef(null); autRef.current = autorizacao;
+  const sessaoAut = useRef(null);              // sessão (session_id do token) que iniciou a autorização
+  const otpEmitido = useRef(false);
+  const destrutivoFeito = useRef(false);       // a confirmação foi enviada com resultado desconhecido: não se repete sozinha
+  const aguardar = useEspera(info.disponivel);
+  useEffect(() => { vivo.current = true; return () => { vivo.current = false; }; }, []);
+  const valido = (r) => vivo.current && (!r.uid || r.uid === uid);
+  const interpretar = (d) => ({
+    disponivel: d.ok === true && d.edge_activa === true && d.eliminacao_disponivel === true && d.eliminacao_email_disponivel === true && d.eliminacao_execucao_disponivel === true,
+    completo: typeof d.eliminacao_disponivel === "boolean",
+    reconciliacao: d.eliminacao_reconciliacao_necessaria !== false,   // só serve se vier explicitamente false
+    pedido: d.eliminacao_pedido_estado,
+    subscricao: d.eliminacao_subscricao_activa === true,
+    reembolso: d.reembolso_automatico === true,
+  });
+  const guardarInfo = (d) => setInfo(prev => ({
+    expira: typeof (d && d.expira_em) === "string" ? d.expira_em : prev.expira,
+    disponivel: typeof (d && d.disponivel_em) === "string" ? d.disponivel_em : prev.disponivel,
+    restantes: numOuNulo(d && d.tentativas_restantes) !== null ? numOuNulo(d.tentativas_restantes) : prev.restantes,
+  }));
+  // Falha ao consultar o estado: a autorização de execução anteriormente apresentada deixa de valer (estado e autorização limpos).
+  const invalidarExecucao = () => {
+    const id = autRef.current;
+    const sid = sessaoAut.current;
+    autRef.current = null; sessaoAut.current = null; otpEmitido.current = false;
+    setEst(null); setAutorizacao(null); setOtp(""); setAceita(false);
+    setInfo(prev => ({ ...prev, expira: null, restantes: null }));
+    if (id && sid && !destrutivoFeito.current) {
+      sessaoIdAtual().then(actual => {
+        if (actual === sid) return segChamar("cancelar", { autorizacao_id: id });
+      }).catch(() => {});
+    }
+    setFase(f => ["info", "codigo", "reautenticar"].includes(f) ? "carregar" : f);
+    setErroEstado(true);
+  };
+  // Estado actual e válido, lido imediatamente antes de iniciar ou confirmar a eliminação.
+  const estadoActualPermite = async () => {
+    const r = await segChamar("estado");
+    if (!valido(r)) return false;
+    if (r.tipo !== "ok") { invalidarExecucao(); setAviso(mensagem(r, "Não foi possível confirmar o estado da eliminação. Nada foi eliminado. Tenta de novo.")); return false; }
+    const e = interpretar(r.dados);
+    if (!e.completo) { invalidarExecucao(); setAviso("Não foi possível confirmar o estado da eliminação. Nada foi eliminado. Tenta de novo."); return false; }
+    setEst(e);
+    if (!e.disponivel || e.reconciliacao || !PEDIDO_ELIMINACAO_LIVRE.includes(e.pedido)) { invalidarExecucao(); setAviso("A eliminação não está disponível neste momento. Nada foi eliminado."); return false; }
+    return true;
+  };
+  useExpiracao(info.expira, autorizacao != null && fase === "codigo", () => {
+    if (!emVoo.current) {
+      invalidarExecucao(); setAceita(false); setFase("carregar");
+      setAviso("O código expirou. Pede um código novo.");
+    }
+  });
+  const consultar = async () => {
+    if (emVoo.current) return;
+    emVoo.current = true; setErroEstado(false);
+    try {
+      const r = await segChamar("estado");
+      if (!valido(r)) return;
+      if (r.tipo === "sessao") { invalidarExecucao(); setFase(destrutivoFeito.current ? "sessao_terminada" : "carregar"); setErroEstado(!destrutivoFeito.current); return; }
+      if (r.tipo !== "ok") { invalidarExecucao(); setErroEstado(true); return; }
+      const e = interpretar(r.dados);
+      if (!e.completo) { invalidarExecucao(); setErroEstado(true); return; }                 // resposta incompleta ≠ «sem pedido»
+      setEst(e);
+      // Depois de um resultado desconhecido, só se volta a permitir uma tentativa se o servidor disser, de forma explícita, que não há pedido.
+      const livreExplicito = ["nenhum", "sem_pedido", "cancelado", "expirado"].includes(e.pedido);
+      setFase(prev => prev === "carregar" ? "info" : (prev === "inconclusivo" && livreExplicito && e.disponivel && !e.reconciliacao) ? "info" : prev);
+      if (destrutivoFeito.current && livreExplicito) { destrutivoFeito.current = false; setAutorizacao(null); otpEmitido.current = false; setOtp(""); }
+    } finally { emVoo.current = false; }
+  };
+  useEffect(() => { consultar(); /* eslint-disable-next-line */ }, []);
+  const pedidoEmCurso = est && !PEDIDO_ELIMINACAO_LIVRE.includes(est.pedido);
+  const bloqueado = !est || !est.disponivel || est.reconciliacao || pedidoEmCurso;
+  const mensagem = (r, geral) => (r.tipo === "rede" ? "Sem ligação ao servidor. Verifica a ligação e tenta de novo." : r.tipo === "sessao" ? "A tua sessão terminou. Entra de novo." : (r.msg || geral));
+
+  // Autenticação recente (máx. 15 min no servidor; aqui 10, para sobrar tempo) pelo fluxo existente: código por e-mail ou telefone.
+  const prepararAutorizacao = async () => {
+    if (emVoo.current || bloqueado || !aceita) return;
+    emVoo.current = true; setOcupado(true); setAviso(null);
+    try {
+      const a = await autenticacaoRecente();
+      if (!vivo.current || a.uid !== uid) return;
+      if (!a.recente) { setConta({ email: a.email, phone: a.phone }); setReEnviado(false); setReCodigo(""); setFase("reautenticar"); return; }
+    } finally { emVoo.current = false; if (vivo.current) setOcupado(false); }
+    await iniciarAutorizacao();
+  };
+  const enviarCodigoReauth = async () => {
+    if (emVoo.current) return;
+    emVoo.current = true; setOcupado(true); setAviso(null);
+    try {
+      const { error } = conta.email ? await supabase.auth.signInWithOtp({ email: conta.email, options: { shouldCreateUser: false } })
+        : await supabase.auth.signInWithOtp({ phone: conta.phone, options: { shouldCreateUser: false } });
+      if (!vivo.current) return;
+      if (error) { setAviso("Não foi possível enviar o código. Tenta de novo daqui a pouco."); return; }
+      setReEnviado(true);
+    } catch (e) { if (vivo.current) setAviso("Não foi possível enviar o código. Verifica a ligação e tenta de novo."); }
+    finally { emVoo.current = false; if (vivo.current) setOcupado(false); }
+  };
+  const verificarReauth = async () => {
+    if (emVoo.current) return;
+    if (reCodigo.length < 4) return setAviso("Escreve o código que recebeste.");
+    emVoo.current = true; setOcupado(true); setAviso(null);
+    let ok = false;
+    try {
+      const params = conta.email ? { email: conta.email, token: reCodigo, type: "email" } : { phone: conta.phone, token: reCodigo, type: "sms" };
+      const { data, error } = await supabase.auth.verifyOtp(params);
+      ok = !error && !!(data && data.user && data.user.id === uid);
+      if (!ok && vivo.current) setAviso("Código inválido ou expirado. Confirma o código e tenta de novo.");
+    } catch (e) { if (vivo.current) setAviso("Não foi possível confirmar o código. Tenta de novo."); }
+    finally { emVoo.current = false; if (vivo.current) setOcupado(false); }
+    if (ok && vivo.current) await iniciarAutorizacao();          // a autorização nasce já na sessão renovada e fica ligada a ela
+  };
+  // Cria uma autorização nova (cancelando a anterior, se houver) e pede o OTP. Nunca reutiliza uma autorização para novo OTP.
+  const iniciarAutorizacao = async () => {
+    if (emVoo.current || !vivo.current) return;
+    emVoo.current = true; setOcupado(true); setAviso(null);
+    let reler = false;
+    try {
+      let id = autRef.current;
+      if (id != null && otpEmitido.current) { await segChamar("cancelar", { autorizacao_id: id }).catch(() => {}); id = null; setAutorizacao(null); autRef.current = null; otpEmitido.current = false; setOtp(""); }
+      if (id == null) {
+        if (!(await estadoActualPermite())) { if (vivo.current) setFase(f => (f === "reautenticar" ? "info" : f)); return; }
+        const r = await segChamar("iniciar_eliminacao", { confirmacao: true, metodo: "email" });
+        if (!valido(r)) return;
+        id = r.tipo === "ok" ? idAutorizacao(r.dados) : null;
+        if (id == null) {
+          guardarInfo(r.dados);
+          if (SEG_INCONCLUSIVOS.includes(segCodigo(r)) || segSemResposta(r)) { setFase("inconclusivo"); destrutivoFeito.current = true; return; }   // pode ter ficado um pedido: confirma-se o estado
+          setFase("info"); setAviso(mensagem(r, "Não foi possível iniciar a eliminação. Nada foi eliminado.")); reler = true; return;
+        }
+        setAutorizacao(id); autRef.current = id; sessaoAut.current = await sessaoIdAtual();
+      }
+      const o = await segChamar("solicitar_otp", { autorizacao_id: id });
+      if (!valido(o)) return;
+      guardarInfo(o.dados);
+      if (o.tipo !== "ok") { otpEmitido.current = true; setFase("codigo"); setAviso(mensagem(o, "Não foi possível enviar o código. Tenta de novo daqui a pouco.")); return; }   // uma autorização só permite uma emissão
+      otpEmitido.current = true; setOtp(""); setFase("codigo");
+    } finally { emVoo.current = false; if (vivo.current) setOcupado(false); }
+    if (reler && vivo.current) consultar();                       // um pedido recusado pode ter criado um pedido pendente: relê-se o estado
+  };
+  const reenviarOtp = async () => { if (!aguardar) await iniciarAutorizacao(); };
+const confirmar = async () => {
+  if (emVoo.current || destrutivoFeito.current) return;
+
+  if (!/^\d{8}$/.test(otp)) {
+    return setAviso(
+      "Escreve o código de 8 dígitos que recebeste no e-mail."
+    );
+  }
+
+  const limparPedido = () => {
+    autRef.current = null;
+    sessaoAut.current = null;
+    otpEmitido.current = false;
+    setAutorizacao(null);
+    setOtp("");
+    setInfo(prev => ({
+      ...prev,
+      expira: null,
+      restantes: null
+    }));
+  };
+
+  emVoo.current = true;
+  setOcupado(true);
+  setAviso(null);
+
+  try {
+    const sid = await sessaoIdAtual();
+
+    if (!vivo.current) return;
+
+    if (!sid || !sessaoAut.current ||
+        sid !== sessaoAut.current) {
+      limparPedido();
+      setEst(null);
+      setAceita(false);
+      setErroEstado(true);
+      setFase("carregar");
+      setAviso(
+        "A tua sessão mudou. Por segurança, recomeça o pedido."
+      );
+      return;
+    }
+
+    const expira = Date.parse(info.expira || "");
+
+    if (!Number.isFinite(expira) ||
+        expira <= Date.now()) {
+      limparPedido();
+      setEst(null);
+      setAceita(false);
+      setErroEstado(true);
+      setFase("carregar");
+      setAviso(
+        "O código expirou. Pede um código novo."
+      );
+      return;
+    }
+
+    if (!(await estadoActualPermite())) return;
+
+    const aid = autRef.current;
+    const sidActual = await sessaoIdAtual();
+
+    if (!vivo.current) return;
+
+    if (!aid || !sidActual ||
+        sidActual !== sessaoAut.current ||
+        expira <= Date.now()) {
+      limparPedido();
+      setEst(null);
+      setAceita(false);
+      setErroEstado(true);
+      setFase("carregar");
+      return;
+    }
+
+    const r = await segChamar(
+      "confirmar_eliminacao",
+      {
+        confirmacao: true,
+        autorizacao_id: aid,
+        otp: String(otp)
+      }
+    );
+
+    if (!valido(r)) return;
+
+    const d = r.dados || {};
+    const cod = segCodigo(r);
+
+    if (
+      r.tipo === "ok" &&
+      d.ok === true &&
+      d.codigo === "conta_eliminada" &&
+      d.conta_eliminada === true
+    ) {
+      destrutivoFeito.current = true;
+      limparPedido();
+      setFase("feito");
+      await onEliminada();
+      return;
+    }
+
+    guardarInfo(d);
+
+    if (cod === "otp_incorrecto") {
+      const rest = numOuNulo(
+        d.tentativas_restantes
+      );
+
+      if (rest !== null && rest > 0) {
+        setOtp("");
+        setAviso(
+          `Código incorrecto. Tentativas restantes: ${rest}. Nada foi eliminado.`
+        );
+        return;
+      }
+    }
+
+    if (
+      SEG_INCONCLUSIVOS.includes(cod) ||
+      segSemResposta(r) ||
+      r.tipo === "ok"
+    ) {
+      destrutivoFeito.current = true;
+      limparPedido();
+      setEst(null);
+      setFase("inconclusivo");
+      return;
+    }
+
+    limparPedido();
+    setEst(null);
+    setAceita(false);
+    setErroEstado(true);
+    setFase("carregar");
+
+    setAviso(
+      mensagem(
+        r,
+        "A autorização terminou. Recomeça o pedido."
+      )
+    );
+
+  } catch {
+    if (vivo.current) {
+      destrutivoFeito.current = true;
+      limparPedido();
+      setEst(null);
+      setFase("inconclusivo");
+    }
+  } finally {
+    emVoo.current = false;
+
+    if (vivo.current) {
+      setOcupado(false);
+    }
+  }
+};
+  const btnSec = { width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "14px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.92em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 };
+  const caixaAviso = aviso && <div role="alert" style={{ color: "#EF4444", fontSize: "0.84em", marginBottom: 12, lineHeight: 1.5 }}>{aviso}</div>;
+  const campo = { ...S.input, textAlign: "center", letterSpacing: "0.25em", fontSize: "1.15em" };
+  return (
+    <div style={S.setup}>
+      <div style={S.setupCard}>
+        {fase !== "feito" && <button onClick={onVoltar} disabled={ocupado} style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginBottom: 14, padding: 0 }}>‹ Definições</button>}
+        <div style={{ ...S.logo, fontSize: "1.1em", marginBottom: 10 }}>Eliminar conta</div>
+        {onGuia && fase !== "feito" && <button onClick={onGuia} style={{ background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.84em", cursor: "pointer", fontFamily: "inherit", padding: "0 0 10px", display: "block" }}>Como funciona</button>}
+        {fase === "carregar" && (erroEstado ? (
+          <>
+            <p style={{ color: "#EF4444", fontSize: "0.88em", lineHeight: 1.5, marginBottom: 14 }}>Não foi possível verificar se podes eliminar a conta. Nada foi alterado. Verifica a ligação e tenta de novo.</p>
+            <button onClick={() => { setErroEstado(false); consultar(); }} style={S.btn}>Tentar de novo</button>
+          </>
+        ) : <div style={{ color: "#A09880", fontSize: "0.9em" }}>A verificar…</div>)}
+        {fase === "info" && est && (
+          <>
+            {!est.disponivel && <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 14, fontSize: "0.86em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>A eliminação de conta não está disponível neste momento. Tenta mais tarde ou fala com o suporte.</div>}
+            {est.disponivel && est.reconciliacao && <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 14, fontSize: "0.86em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>A tua conta tem uma verificação pendente e não pode ser eliminada agora. Fala com o suporte.</div>}
+            {est.disponivel && !est.reconciliacao && pedidoEmCurso && <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 14, fontSize: "0.86em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>Já existe um pedido de eliminação em curso. Não podes iniciar outro até estar concluído. Fala com o suporte se precisares.</div>}
+            <p style={{ color: "#E8E0D0", fontSize: "0.92em", lineHeight: 1.6, marginBottom: 10 }}>Eliminar a conta é <b>definitivo</b>. Não é possível desfazer.</p>
+            <ul style={{ color: "#A09880", fontSize: "0.86em", lineHeight: 1.6, margin: "0 0 14px", paddingLeft: 18 }}>
+              <li>Perdes o acesso à Klaco e aos teus dados financeiros.</li>
+              {est.subscricao && <li>Tens uma subscrição activa: ao eliminar a conta, deixas de a poder usar.</li>}
+              {!est.reembolso && <li>Não há reembolso automático do que já pagaste.</li>}
+              <li>Alguns registos podem ser conservados por obrigações legais.</li>
+            </ul>
+            {caixaAviso}
+            {!bloqueado && (
+              <>
+                <button onClick={() => setAceita(v => !v)} aria-pressed={aceita} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, background: aceita ? "#EF44440F" : "#0A0A0A", border: `1px solid ${aceita ? "#EF4444" : "#1E1E1E"}`, borderRadius: 14, padding: "14px", cursor: "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 12 }}>
+                  <div style={{ width: 22, height: 22, borderRadius: 6, border: `2px solid ${aceita ? "#EF4444" : "#3A3A3A"}`, background: aceita ? "#EF4444" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{aceita && <Icone nome="check" size={12} color="#fff" sw={3.2} />}</div>
+                  <span style={{ color: "#E8E0D0", fontSize: "0.88em", lineHeight: 1.4 }}>Percebo que a eliminação é definitiva e quero eliminar a minha conta.</span>
+                </button>
+                <button onClick={prepararAutorizacao} disabled={!aceita || ocupado} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: aceita && !ocupado ? "pointer" : "default", fontFamily: "inherit", opacity: aceita && !ocupado ? 1 : 0.5, marginBottom: 10 }}>{ocupado ? "A preparar…" : "Continuar"}</button>
+              </>
+            )}
+            <button onClick={onVoltar} style={btnSec}>Cancelar</button>
+          </>
+        )}
+        {fase === "reautenticar" && (
+          <>
+            <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.6, marginBottom: 14 }}>Para a tua segurança, confirma que és tu. {!reEnviado ? `Vamos enviar um código para ${mascarar(conta.email || conta.phone)}.` : "Escreve o código que recebeste."}</p>
+            {caixaAviso}
+            {!reEnviado ? <button onClick={enviarCodigoReauth} disabled={ocupado || (!conta.email && !conta.phone)} style={{ ...S.btn, opacity: ocupado ? 0.6 : 1, marginBottom: 10 }}>{ocupado ? "A enviar…" : "Enviar código"}</button> : (
+              <>
+                <div style={S.field}><label style={S.label}>CÓDIGO</label><input value={reCodigo} onChange={e => setReCodigo(e.target.value.replace(/\D/g, "").slice(0, 10))} inputMode="numeric" autoComplete="one-time-code" style={campo} /></div>
+                <button onClick={verificarReauth} disabled={ocupado} style={{ ...S.btn, opacity: ocupado ? 0.6 : 1, marginBottom: 10 }}>{ocupado ? "A confirmar…" : "Confirmar"}</button>
+              </>
+            )}
+            <button onClick={onVoltar} disabled={ocupado} style={btnSec}>Cancelar</button>
+          </>
+        )}
+        {fase === "codigo" && (
+          <>
+            <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.6, marginBottom: 14 }}>Enviámos um código para o teu e-mail. Escreve-o para confirmar a eliminação definitiva da conta.</p>
+            <div style={S.field}><label style={S.label}>CÓDIGO DO E-MAIL (8 DÍGITOS)</label><input value={otp} onChange={e => setOtp(e.target.value.replace(/\D/g, "").slice(0, 8))} inputMode="numeric" autoComplete="one-time-code" maxLength={8} style={campo} /></div>
+            {info.restantes !== null && <div style={{ color: "#8A8070", fontSize: "0.78em", marginBottom: 10 }}>Tentativas restantes: {info.restantes}</div>}
+            {caixaAviso}
+            <button onClick={confirmar} disabled={ocupado || destrutivoFeito.current} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: ocupado ? "default" : "pointer", fontFamily: "inherit", opacity: ocupado ? 0.6 : 1, marginBottom: 10 }}>{ocupado ? "A eliminar…" : "Eliminar a minha conta"}</button>
+            <button onClick={reenviarOtp} disabled={ocupado || aguardar} style={{ ...btnSec, opacity: (ocupado || aguardar) ? 0.5 : 1 }}>{aguardar ? `Novo código disponível às ${fmtDataHoraLuanda(info.disponivel)}` : "Enviar outro código"}</button>
+            <button onClick={onVoltar} disabled={ocupado} style={btnSec}>Cancelar</button>
+          </>
+        )}
+        {fase === "inconclusivo" && (
+          <>
+            <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 14, fontSize: "0.86em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>Não conseguimos confirmar se a conta foi eliminada. Não tentes de novo. Consulta o estado ou fala com o suporte.</div>
+            {est && pedidoEmCurso && <p style={{ color: "#A09880", fontSize: "0.84em", marginBottom: 12 }}>O pedido de eliminação ainda está em curso.</p>}
+            <button onClick={consultar} disabled={ocupado} style={S.btn}>Consultar estado</button>
+          </>
+        )}
+        {fase === "sessao_terminada" && (
+          <>
+            <p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 14 }}>A tua sessão terminou. Se a eliminação tiver sido concluída, a conta já não existe. Entra de novo para confirmar.</p>
+            <button onClick={onEliminada} style={S.btn}>Continuar</button>
+          </>
+        )}
+        {fase === "feito" && <p style={{ color: "#22C55E", fontSize: "0.95em", fontWeight: 700 }}>A tua conta foi eliminada.</p>}
       </div>
     </div>
   );
@@ -2630,19 +3297,50 @@ function GrupoConfig({ titulo, children }) {
 // ── NOTIFICAÇÕES PUSH (secção das Definições) ────────────────────────────────
 // ctx: { uid, sessao() → { uid, sessao }, mesma(uid, sessao) → bool }: cada operação guarda o utilizador e a sessão com
 // que começou e só actua se continuarem a ser os mesmos (respostas atrasadas nunca afectam outra conta).
-// Secção única «Notificações»: Lembrete diário e Novidades e promoções (consentimentos já existentes em notifLembrete/
-// notifNovidades) + autorização de notificações no telemóvel, que reutiliza o Web Push e as RPCs já existentes.
-function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif }) {
-  const [fase, setFase] = useState("a_carregar");      // a_carregar | ok | erro
+// ── Notificações: dois interruptores (Notificações diárias; Novidades e promoções) ────────────────────────────
+// A fonte é o servidor: klaco_notificacoes_consultar_preferencias() e klaco_notificacoes_guardar_opcoes(). Nada se grava em
+// perfis.dados. O consentimento por canal (e-mail, telemóvel) é sempre explícito e contextual: pede-se ao ligar um interruptor,
+// nunca se concede sozinho, e quando não há novo consentimento envia-se p_consentimentos: {}.
+// Contrato de klaco_notificacoes_consultar_preferencias(): «preferencias» é uma LISTA com um objecto por canal (canal: "email" | "web_push"),
+// cada um com disponivel, activo, subscricoes, pagamentos, convites, lembretes, alertas_financeiros, objectivos, novidades, consentimento_em,
+// consentimento_versao, consentimento_versao_activa, consentimento_publicado_em e consentimento_valido. A validade do consentimento é a
+// que o servidor indica (consentimento_valido), nunca uma comparação de versões feita aqui.
+const NOTIF_CANAIS = ["email", "web_push"];
+const NOTIF_CATEGORIAS_DIARIAS = ["subscricoes", "pagamentos", "convites", "lembretes", "alertas_financeiros", "objectivos"];
+function notifInfoCanal(lista, nome) {
+  const c = Array.isArray(lista) ? objetoOuNulo(lista.find(x => x && x.canal === nome)) : null;
+  if (!c) return { existe: false, disponivel: false, versao: null, valido: false, diarias: false, novidades: false };
+  const versao = (typeof c.consentimento_versao_activa === "string" || typeof c.consentimento_versao_activa === "number") && String(c.consentimento_versao_activa) !== "" ? String(c.consentimento_versao_activa) : null;
+  const valido = c.consentimento_valido === true;
+  return { existe: true, disponivel: c.disponivel === true, versao, valido,
+    diarias: valido && NOTIF_CATEGORIAS_DIARIAS.some(k => c[k] === true),
+    novidades: valido && c.novidades === true };
+}
+function notifNormalizar(d) {
+  if (!d || typeof d !== "object" || typeof d.notificacoes_diarias !== "boolean" || typeof d.novidades_promocoes !== "boolean" || !Array.isArray(d.preferencias)) return null; // resposta incompleta ≠ «sem preferências»
+  // notificacoes_sincronizadas:false é um estado inicial legítimo (todos os utilizadores existentes): não bloqueia nada.
+  return { diarias: d.notificacoes_diarias, novidades: d.novidades_promocoes, emailVerificado: d.email_verificado === true,
+    canais: { email: notifInfoCanal(d.preferencias, "email"), web_push: notifInfoCanal(d.preferencias, "web_push") } };
+}
+// Gravação: sucesso só com ok:true e codigo "opcoes_guardadas" (wpRpc já exige ok:true e valida a identidade).
+async function notifGuardar(uid, diarias, novidades, consentimentos) {
+  const r = await wpRpc("klaco_notificacoes_guardar_opcoes", { p_diarias: !!diarias, p_novidades: !!novidades, p_consentimentos: consentimentos && typeof consentimentos === "object" ? consentimentos : {} }, uid);
+  if (r.ok && r.dados && r.dados.codigo === "opcoes_guardadas") return { ok: true };
+  return { ok: false, rede: !!r.rede };
+}
+const NOTIF_PROPOSITOS = { diarias: { rot: "Notificações diárias", sub: "Lembretes, alertas e actualizações da tua conta.", icone: "bell" }, novidades: { rot: "Novidades e promoções", sub: "Novidades, ofertas e campanhas do Klaco.", icone: "megaphone" } };
+function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
+  const [fase, setFase] = useState("a_carregar");      // telemóvel: a_carregar | ok | erro
   const [estado, setEstado] = useState(null);          // resposta de klaco_web_push_consultar_estado
-  const [canal, setCanal] = useState(null);            // preferências do canal web_push (null = não foi possível ler)
-  const [categorias, setCategorias] = useState(() => wpCategoriasCompletas(null));
+  const [prefs, setPrefs] = useState(null);            // preferências normalizadas (null = não foi possível ler)
+  const [prefsFase, setPrefsFase] = useState("a_carregar"); // a_carregar | ok | erro
   const [local, setLocal] = useState({ sub: false, dispositivoId: null, pendente: false, indef: false }); // subscrição deste navegador que pertence a esta conta
   const [permissao, setPermissao] = useState(wpSuportado() ? Notification.permission : "unsupported");
   const [ocupado, setOcupado] = useState(null);
   const [msg, setMsg] = useState(null);
-  const [dialogo, setDialogo] = useState(null);         // { tipo: "dispositivo" | "global" | "este", dispositivo? }
-  const [mais, setMais] = useState(false);              // «Mais opções»: outras categorias, dispositivos e desactivar em todos
+  const [dialogo, setDialogo] = useState(null);         // { tipo: "dispositivo" | "global" | "este" | "canais", ... }
+  const [escolha, setEscolha] = useState({ email: false, web_push: false });
+  const [mais, setMais] = useState(false);              // «Mais opções»: dispositivos e desactivar em todos
   // Ciclo de vida compatível com React.StrictMode: o efeito repõe true na montagem e põe false na limpeza.
   const vivo = useRef(true);
   const geracao = useRef(0);       // só a última leitura (desta montagem e sessão) altera o estado
@@ -2657,40 +3355,39 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
     if (!uid) return;
     const ger = ++geracao.current;
     const epoca = wpEpoca;
-    tentouAlinhar.current = "";
     const vale = () => vivo.current && ger === geracao.current && ctx.mesma(uid, sessao) && epoca === wpEpoca;
     const [e, pr] = await Promise.all([
       wpRpc("klaco_web_push_consultar_estado", {}, uid),
       wpRpc("klaco_notificacoes_consultar_preferencias", {}, uid),
     ]);
     if (!vale()) return;
+    // Uma consulta falhada ou incompleta NÃO é «sem consentimento»: as preferências ficam por ler e nada se grava.
+    const np = pr.ok ? notifNormalizar(pr.dados) : null;
+    setPrefs(np); setPrefsFase(np ? "ok" : "erro");
     if (!e.ok) { setFase("erro"); return; }
     let rec;
     try { rec = await wpReconciliar(uid, e.dados, bytesChave); } catch (er) { rec = { meu: false, indef: true, dispositivoId: null, pendente: false }; }
     if (!vale()) return;
     setEstado(e.dados);
     setLocal({ sub: !!rec.meu, dispositivoId: rec.dispositivoId, pendente: !!rec.pendente, indef: !!rec.indef });
-    // Uma consulta falhada NÃO é «sem consentimento»: canal fica null e a activação fica bloqueada.
-    const c = pr.ok ? wpCanalWebPush(pr.dados) : null;
-    setCanal(pr.ok ? (c || {}) : null);
-    setCategorias(wpCategoriasCompletas(wpCategoriasDoCanal(c)));
     setPermissao(suportado ? Notification.permission : "unsupported");
     setFase("ok");
     if (onDisponivel) onDisponivel(e.dados.disponivel === true);
   };
+  const recarregar = () => { setFase("a_carregar"); setPrefsFase("a_carregar"); carregar(); };
   useEffect(() => { carregar(); return () => { geracao.current++; }; /* eslint-disable-next-line */ }, [ctx.uid]);
 
   const disponivel = !!(estado && estado.disponivel === true);
   const dispositivos = Array.isArray(estado && estado.dispositivos) ? estado.dispositivos : [];
   const activos = dispositivos.filter(d => d && d.activo !== false);
-  const versao = estado && estado.consentimento_versao != null ? String(estado.consentimento_versao) : null;
-  const prefsLidas = canal !== null;
-  const consentimentoValido = !!(canal && canal.activo === true && versao && String(canal.consentimento_versao) === versao);
+  const prefsLidas = prefsFase === "ok" && !!prefs;
+  const pronto = prefsLidas;                                              // os interruptores só dependem de uma consulta válida
+  const versaoWp = prefs ? prefs.canais.web_push.versao : null;           // sempre consentimento_versao_activa do próprio canal
+  const versaoEmail = prefs && prefs.canais.email.versao;
   const esteActivo = !!(local.sub && local.dispositivoId != null && activos.some(d => wpMesmoId(wpIdDispositivo(d), local.dispositivoId)));
   const max = Number(estado && estado.max_dispositivos) || null;
   const total = Number(estado && estado.total_dispositivos_activos);
   const noLimite = !!(max && Number.isFinite(total) && total >= max && !esteActivo && !local.sub);
-  const temEscolhas = !!(canal && Object.keys(wpCategoriasDoCanal(canal)).length > 0);
   // Bloqueio síncrono por referência (setOcupado só serve para mostrar o estado).
   const pode = (op, fn) => async (...a) => {
     if (bloq.current) return;
@@ -2699,8 +3396,9 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
   };
   const aviso = (m) => { if (vivo.current) setMsg(m); };
 
-  // Activar neste dispositivo. A permissão do navegador pede-se aqui, dentro do toque em «Activar».
-  const activar = pode("activar", async (cats) => {
+  // Activar neste dispositivo. A permissão do navegador pede-se aqui, dentro de um toque do utilizador. As opções e o consentimento
+  // gravam-se numa só chamada (klaco_notificacoes_guardar_opcoes) com a versão activa lida das preferências.
+  const activar = pode("activar", async ({ diarias, novidades, consentimentos }) => {
     const { uid, sessao } = ctx.sessao();
     if (!uid) return;
     setDialogo(null);
@@ -2709,7 +3407,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
     try {
       if (!suportado) return aviso({ tipo: "erro", texto: "Este navegador não permite notificações no telemóvel." });
       if (!bytesChave) return aviso({ tipo: "erro", texto: "As notificações no telemóvel não estão disponíveis neste momento." });
-      if (!versao) return aviso({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." });
+      if (!versaoWp) return aviso({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." });
       if (!prefsLidas) return aviso({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." });
       let perm = Notification.permission;
       if (perm === "default") { try { perm = await Notification.requestPermission(); } catch (e) { perm = "denied"; } }
@@ -2749,14 +3447,10 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
         // Metadados gravados ANTES do registo: se o resultado ficar incerto, a mesma subscrição é reutilizada (idempotente).
         const idAnterior = dono && dono.endpoint === sub.endpoint ? dono.dispositivoId : null;
         if (!wpGravarDono({ uid, endpoint: sub.endpoint, dispositivoId: idAnterior, pendente: idAnterior == null })) { if (criada) await sub.unsubscribe().catch(() => {}); return { erro: "Não foi possível guardar os dados deste dispositivo. Tenta de novo." }; }
-        // 3. Consentimento: só se grava se ainda não for válido ou se as categorias mudaram.
-        const antes = wpCategoriasCompletas(wpCategoriasDoCanal(canal));
-        const mudou = WP_CATEGORIAS.some(([k]) => !!cats[k] !== antes[k]);
-        if (!consentimentoValido || mudou) {
-          const g = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: wpCategoriasCompletas(cats), p_consentimento: true, p_consentimento_versao: versao }, uid);
-          if (!g.ok) { if (criada) await descartar(); return g.rede ? { erro: "Não foi possível guardar o teu consentimento. Verifica a ligação e tenta de novo." } : { erro: "Não foi possível guardar o teu consentimento. Tenta de novo." }; }
-          if (!valida()) { if (criada) await descartar(); return { fim: true }; }
-        }
+        // 3. Opções e consentimento explícito (uma só chamada). Só vale com ok:true e codigo "opcoes_guardadas".
+        const g = await notifGuardar(uid, diarias, novidades, consentimentos);
+        if (!g.ok) { if (criada) await descartar(); return g.rede ? { erro: "Não foi possível guardar a tua autorização. Verifica a ligação e tenta de novo." } : { erro: "Não foi possível guardar a tua autorização. Tenta de novo." }; }
+        if (!valida()) { if (criada) await descartar(); return { fim: true }; }
         // 4. Registo do dispositivo no servidor.
         const r = await wpRpc("klaco_web_push_registar_dispositivo", { p_endpoint: sub.endpoint, p_p256dh: keys.p256dh, p_auth: keys.auth }, uid);
         if (r.ok && r.dados.dispositivo_id != null) {
@@ -2786,6 +3480,53 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
     }
   });
 
+  // Grava as opções (e, se houver, consentimento por canal que não exija o navegador). Sucesso só com «opcoes_guardadas».
+  // Depois de gravar — com sucesso ou erro — volta a consultar as preferências.
+  const guardarOpcoes = pode("opcoes", async (diarias, novidades, consentimentos) => {
+    const { uid, sessao } = ctx.sessao();
+    if (!uid) return;
+    setDialogo(null);
+    const r = await notifGuardar(uid, diarias, novidades, consentimentos);
+    if (!vivo.current || !ctx.mesma(uid, sessao)) return;
+    aviso(r.ok ? { tipo: "ok", texto: "Escolha guardada." } : { tipo: "erro", texto: r.rede ? "Sem ligação ao servidor. A tua escolha não foi guardada. Tenta de novo." : "Não foi possível guardar a tua escolha. Tenta de novo." });
+    await carregar();
+  });
+
+  // Consentimento a enviar para um canal: o que já era válido mantém-se; só se acrescenta o que o utilizador autoriza agora.
+  const consentimentoCanal = (canal, versao, diariasAgora, novidadesAgora) => {
+    const ant = prefs.canais[canal];
+    return { versao, diarias: !!(diariasAgora || ant.diarias), novidades: !!(novidadesAgora || ant.novidades) };
+  };
+  // Interruptor: desligar grava logo (sem novo consentimento). Ligar pede, uma vez e se for preciso, o canal.
+  const alternar = (qual) => {
+    if (bloq.current || !pronto) return;
+    const diarias = qual === "diarias" ? !prefs.diarias : prefs.diarias;
+    const novidades = qual === "novidades" ? !prefs.novidades : prefs.novidades;
+    if (!(qual === "diarias" ? diarias : novidades)) return guardarOpcoes(diarias, novidades, {});
+    const jaAutorizado = NOTIF_CANAIS.some(c => prefs.canais[c][qual] === true && (c !== "email" || prefs.emailVerificado));
+    if (jaAutorizado) return guardarOpcoes(diarias, novidades, {});    // já existe consentimento válido: preserva-se, não se pede outra vez
+    setEscolha({ email: false, web_push: false });
+    setDialogo({ tipo: "canais", qual, diarias, novidades });
+  };
+  const confirmarCanais = () => {
+    if (bloq.current || !dialogo || dialogo.tipo !== "canais") return;
+    const { qual, diarias, novidades } = dialogo;
+    const agoraD = qual === "diarias", agoraN = qual === "novidades";
+    const consentimentos = {};
+    if (escolha.email && prefs.emailVerificado && versaoEmail) consentimentos.email = consentimentoCanal("email", versaoEmail, agoraD, agoraN);
+    if (escolha.web_push && versaoWp) consentimentos.web_push = consentimentoCanal("web_push", versaoWp, agoraD, agoraN);
+    if (consentimentos.web_push) { setDialogo(null); return activar({ diarias, novidades, consentimentos }); }   // pede a permissão do navegador neste toque
+    return guardarOpcoes(diarias, novidades, consentimentos);
+  };
+  // «Permitir notificações»: o toque é a autorização explícita para o telemóvel, para o que já está ligado.
+  const permitirTelemovel = () => {
+    if (bloq.current) return;
+    if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
+    if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Desactiva um para activar este.` }); return; }
+    if (!versaoWp) { setMsg({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." }); return; }
+    activar({ diarias: prefs.diarias, novidades: prefs.novidades, consentimentos: { web_push: { versao: versaoWp, diarias: prefs.diarias || prefs.canais.web_push.diarias, novidades: prefs.novidades || prefs.canais.web_push.novidades } } });
+  };
+
   // Desactivar um dispositivo (este ou outro). Só mexe na subscrição local se o servidor confirmar e se a subscrição
   // local for a do dispositivo desactivado.
   const desactivar = pode("dispositivo", async (d) => {
@@ -2814,95 +3555,37 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
     aviso({ tipo: "ok", texto: "Dispositivo desactivado." });
     if (vivo.current) await carregar();
   });
-
-  // Desactivar todas as notificações Push (revoga o consentimento do canal; os outros canais não mudam).
-  const revogar = pode("global", async () => {
+    // Desactivar o telemóvel em todos os dispositivos: desactiva cada dispositivo activo (RPC existente) e cancela a subscrição deste
+  // navegador. As opções e os consentimentos mantêm-se; os interruptores não mudam.
+  const desactivarTodos = pode("global", async () => {
     const { uid, sessao } = ctx.sessao();
     if (!uid) return;
     setDialogo(null);
     const epoca = wpEpoca;
     const valida = () => ctx.mesma(uid, sessao) && epoca === wpEpoca;
     const res = await wpSerie(async () => {
-      if (!valida()) return { fim: true };
-      const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: false, p_categorias: {}, p_consentimento: false, p_consentimento_versao: null }, uid);
-      if (!r.ok) return { erro: "Não foi possível desactivar as notificações no telemóvel. Tenta de novo." };
+      let falhou = false;
+      for (const d of activos) {
+        if (!valida()) return { fim: true };
+        const id = wpIdDispositivo(d);
+        if (id == null) continue;
+        const r = await wpRpc("klaco_web_push_desactivar_dispositivo", { p_dispositivo_id: id }, uid);
+        if (!r.ok) falhou = true;
+      }
+      if (falhou) return { erro: "Nem todos os dispositivos foram desactivados. Tenta de novo." };
       const dRev = wpLerDono();
       const x = await wpCancelarSemSerie(dd => !dd || dd.uid === uid, dRev ? dRev.endpoint : undefined);
       return x.ok ? { ok: true } : { parcial: true };
     });
     if (!res || res.fim || !valida()) return;
-    if (res.erro) return aviso({ tipo: "erro", texto: res.erro });
+    if (res.erro) { aviso({ tipo: "erro", texto: res.erro }); if (vivo.current) await carregar(); return; }
     aviso(res.ok ? { tipo: "ok", texto: "Notificações no telemóvel desactivadas." } : { tipo: "erro", texto: "As notificações no telemóvel foram desactivadas, mas não foi possível cancelar a subscrição deste navegador." });
     if (vivo.current) await carregar();
   });
 
-  // Categoria: grava todas as categorias, preservando as outras escolhas; só com o consentimento válido.
-  const alterarCategoria = pode("categoria", async (k) => {
-    const { uid, sessao } = ctx.sessao();
-    if (!uid || !consentimentoValido) return;
-    const novas = { ...categorias, [k]: !categorias[k] };
-    setCategorias(novas);
-    const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: novas, p_consentimento: true, p_consentimento_versao: versao }, uid);
-    if (!vivo.current || !ctx.mesma(uid, sessao)) return;
-    if (!r.ok) { setCategorias(categorias); setMsg({ tipo: "erro", texto: "Não foi possível guardar a tua escolha. Tenta de novo." }); return; }
-    setCanal(prev => ({ ...(prev || {}), activo: true, categorias: novas }));
-  });
-
-  // Lembrete diário / Novidades: o interruptor muda sempre o consentimento existente (notifLembrete/notifNovidades). Se o
-  // consentimento das notificações no telemóvel já é válido, a categoria equivalente acompanha-o (todas as categorias são
-  // reenviadas, preservando as outras); se essa gravação falhar, nada muda. Sem consentimento no telemóvel, só muda o primeiro.
-  const alternarNotif = pode("categoria", async (chaveEstado, cat) => {
-    const { uid, sessao } = ctx.sessao();
-    if (!uid) return;
-    if (consentimentoValido && prefsLidas) {
-      const novas = { ...categorias, [cat]: !notif[chaveEstado] };
-      const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: novas, p_consentimento: true, p_consentimento_versao: versao }, uid);
-      if (!vivo.current || !ctx.mesma(uid, sessao)) return;
-      if (!r.ok) { setMsg({ tipo: "erro", texto: "Não foi possível guardar a tua escolha. Tenta de novo." }); return; }
-      setCategorias(novas);
-      setCanal(prev => ({ ...(prev || {}), activo: true, categorias: novas }));
-    }
-    onToggleNotif(chaveEstado);
-  });
-  const alinharCategorias = pode("categoria", async (novas) => {
-    const { uid, sessao } = ctx.sessao();
-    if (!uid || !consentimentoValido) return;
-    const r = await wpRpc("klaco_notificacoes_guardar_preferencias", { p_canal: "web_push", p_activo: true, p_categorias: wpCategoriasCompletas(novas), p_consentimento: true, p_consentimento_versao: versao }, uid);
-    if (!vivo.current || !ctx.mesma(uid, sessao) || !r.ok) return;
-    setCategorias(wpCategoriasCompletas(novas));
-    setCanal(prev => ({ ...(prev || {}), activo: true, categorias: wpCategoriasCompletas(novas) }));
-  });
-  // «Permitir notificações»: o toque é a autorização explícita para o envio ao telemóvel. O Lembrete diário e as Novidades
-  // seguem o que o utilizador já escolheu nos interruptores (sem ter de escolher outra vez). As outras cinco categorias
-  // mantêm EXACTAMENTE o que o servidor tem guardado (autorizações e recusas); nunca se ligam sozinhas: só ficam ligadas
-  // se o utilizador já as tinha autorizado, ou quando as liga em «Mais opções».
-  const permitir = () => {
-    if (bloq.current) return;
-    if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
-    if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Desactiva um para activar este.` }); return; }
-    activar({ ...categorias, lembretes: !!notif.notifLembrete, novidades: !!notif.notifNovidades });
-  };
-  // Consistência entre os interruptores e o telemóvel (só no sentido que restringe): se o consentimento do telemóvel está
-  // válido e um interruptor está desligado, essa categoria não pode continuar ligada no servidor. Nunca liga nada, nunca
-  // mexe nas notificações internas e só tenta uma vez por leitura (sem repetições em ciclo).
-  const tentouAlinhar = useRef("");
-  useEffect(() => {
-    if (fase !== "ok" || !prefsLidas || !consentimentoValido || ocupado) return;
-    const novas = { ...categorias };
-    if (!notif.notifLembrete && novas.lembretes === true) novas.lembretes = false;
-    if (!notif.notifNovidades && novas.novidades === true) novas.novidades = false;
-    if (novas.lembretes === categorias.lembretes && novas.novidades === categorias.novidades) return;
-    const sig = ctx.uid + JSON.stringify(novas);
-    if (tentouAlinhar.current === sig) return;
-    tentouAlinhar.current = sig;
-    alinharCategorias(novas);
-    // eslint-disable-next-line
-  }, [fase, prefsLidas, consentimentoValido, categorias, notif.notifLembrete, notif.notifNovidades, ocupado]);
-
   const iosPorInstalar = wpEIos() && !wpInstalada();
-  const permissaoTxt = permissao === "granted" ? "Permitidas" : permissao === "denied" ? "Bloqueadas no navegador" : permissao === "default" ? "Ainda por pedir" : "Não suportadas";
   const podeActivar = fase === "ok" && disponivel && suportado && !!chave && !iosPorInstalar;
-  const algoParaGerir = fase === "ok" && (consentimentoValido || activos.length > 0 || (canal && canal.activo === true));
+  const algoParaGerir = fase === "ok" && activos.length > 0;
   const caixa = (txt, cor = "#BDB3A0") => <div style={{ padding: "12px 14px", fontSize: "0.82em", lineHeight: 1.5, color: cor, borderBottom: "1px solid #1A1A1A" }}>{txt}</div>;
   const rotuloDisp = (d) => {
     const nome = [d.nome, d.rotulo, d.dispositivo, d.etiqueta].find(x => typeof x === "string" && x.trim());
@@ -2916,51 +3599,57 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
     return t;
   };
 
-  const outrasCats = WP_CATEGORIAS.filter(([k]) => k !== "lembretes" && k !== "novidades");
-  const mostrarPermitir = podeActivar && prefsLidas && !local.indef && !esteActivo && permissao !== "denied";
-  const introTel = fase === "ok" && disponivel && !esteActivo && (suportado || iosPorInstalar);
-  const haBloco = fase !== "ok" || introTel || esteActivo || algoParaGerir || !prefsLidas || local.indef || (disponivel && onGuia) || (disponivel && !suportado && !iosPorInstalar);
+  const algumLigado = !!(prefs && (prefs.diarias || prefs.novidades));
+  const mostrarPermitir = podeActivar && pronto && algumLigado && !local.indef && !esteActivo && permissao !== "denied";
+  const introTel = fase === "ok" && pronto && algumLigado && disponivel && !esteActivo && (suportado || iosPorInstalar);
+  const haBloco = prefsFase !== "ok" || !pronto || fase !== "ok" || introTel || esteActivo || algoParaGerir || local.indef || (disponivel && onGuia) || (disponivel && !suportado && !iosPorInstalar);
+  const optCanal = (c, rot, sub, desactivado) => (
+    <button key={c} disabled={desactivado} onClick={() => setEscolha(e => ({ ...e, [c]: !e[c] }))} aria-pressed={!!escolha[c]}
+      style={{ width: "100%", display: "flex", alignItems: "center", gap: 14, background: escolha[c] ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${escolha[c] ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 14, padding: "14px 16px", cursor: desactivado ? "default" : "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 10, opacity: desactivado ? 0.55 : 1 }}>
+      <div style={{ width: 24, height: 24, borderRadius: 7, border: `2px solid ${escolha[c] ? "#F59E0B" : "#3A3A3A"}`, background: escolha[c] ? "#F59E0B" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{escolha[c] && <Icone nome="check" size={12} color="#000" sw={3.2} />}</div>
+      <div style={{ flex: 1 }}><div style={{ fontSize: "0.95em", fontWeight: 700, color: "#E8E0D0" }}>{rot}</div><div style={{ fontSize: "0.8em", color: "#8A8070", marginTop: 2 }}>{sub}</div></div>
+    </button>
+  );
   return (
     <GrupoConfig titulo="NOTIFICAÇÕES">
-      <LinhaConfig icone="bell" tipo="toggle" titulo="Lembrete diário" sub="Lembra-te de registar os teus gastos e entradas." ativo={!!notif.notifLembrete} onToggle={() => !bloq.current && alternarNotif("notifLembrete", "lembretes")} />
-      <LinhaConfig icone="megaphone" tipo="toggle" titulo="Novidades e promoções" sub="Ofertas e actualizações da Klaco." ativo={!!notif.notifNovidades} onToggle={() => !bloq.current && alternarNotif("notifNovidades", "novidades")} ultimo={!haBloco} />
-      {fase === "a_carregar" && caixa("A verificar as notificações no telemóvel…")}
+      {prefsFase === "a_carregar" && caixa("A verificar as tuas notificações…")}
+      {prefsFase === "erro" && (
+        <>
+          {caixa("Não foi possível ler as tuas preferências de notificações. Não alterámos nada. Verifica a ligação e tenta de novo.", "#EF4444")}
+          <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={recarregar} ultimo={!haBloco} />
+        </>
+      )}
+      {prefsLidas && Object.entries(NOTIF_PROPOSITOS).map(([k, t], i, arr) => (
+        <LinhaConfig key={k} icone={t.icone} tipo="toggle" titulo={t.rot} sub={t.sub} ativo={k === "diarias" ? prefs.diarias : prefs.novidades}
+          onToggle={() => alternar(k)} ultimo={i === arr.length - 1 && !haBloco} />
+      ))}
+      {fase === "a_carregar" && prefsFase !== "a_carregar" && caixa("A verificar as notificações no telemóvel…")}
       {fase === "erro" && (
         <>
           {caixa("Não foi possível ver o estado das notificações no telemóvel. Verifica a ligação e tenta de novo.", "#EF4444")}
-          <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={() => { setFase("a_carregar"); carregar(); }} ultimo />
+          <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={recarregar} ultimo />
         </>
       )}
       {fase === "ok" && disponivel && !suportado && !iosPorInstalar && caixa("Este navegador não permite notificações no telemóvel. As notificações dentro da Klaco continuam a funcionar.")}
-      {fase === "ok" && !prefsLidas && (
-        <>
-          {caixa("Não foi possível ler as tuas preferências de notificações. Verifica a ligação e tenta de novo.", "#EF4444")}
-          <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={() => { setFase("a_carregar"); carregar(); }} />
-        </>
-      )}
       {fase === "ok" && local.indef && caixa("Não foi possível verificar as notificações neste navegador.", "#EF4444")}
-      {introTel && caixa("Recebe as tuas notificações no telemóvel, mesmo com a aplicação fechada.")}
+      {introTel && caixa("Para receberes no telemóvel, mesmo com a aplicação fechada, tens de o autorizar.")}
       {introTel && iosPorInstalar && caixa("No iPhone ou iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e volta aqui para permitir.")}
       {introTel && suportado && permissao === "denied" && caixa("Bloqueaste as notificações neste navegador. Para as receberes, permite as notificações da Klaco nas definições do site.")}
       {mostrarPermitir && (
         <LinhaConfig icone="phone" titulo="Permitir notificações"
           sub={ocupado === "activar" ? "A activar…" : noLimite ? `Limite de ${max} dispositivos atingido` : "Toca para receber neste telemóvel"}
-          onClick={permitir} ultimo={!(algoParaGerir || (disponivel && onGuia))} />
+          onClick={permitirTelemovel} ultimo={!(algoParaGerir || (disponivel && onGuia))} />
       )}
       {fase === "ok" && esteActivo && caixa("Notificações activas neste telemóvel.", "#22C55E")}
-      {fase === "ok" && esteActivo && !Object.values(categorias).some(Boolean) && caixa("Liga o Lembrete diário ou as Novidades e promoções para começares a receber avisos.")}
       {fase === "ok" && esteActivo && (
         <LinhaConfig icone="logout" tipo="perigo" titulo="Desactivar neste dispositivo" sub="Deixas de receber neste telemóvel" onClick={() => !bloq.current && setDialogo({ tipo: "este" })} />
       )}
       {msg && !(msg.tipo === "ok" && esteActivo) && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
-      {fase === "ok" && algoParaGerir && (
-        <LinhaConfig icone="list" titulo="Mais opções" sub={mais ? "Esconder" : "Outros avisos, dispositivos e desactivar em todos"} onClick={() => setMais(v => !v)} ultimo={!mais && !(disponivel && onGuia)} />
+      {algoParaGerir && (
+        <LinhaConfig icone="list" titulo="Mais opções" sub={mais ? "Esconder" : "Dispositivos e desactivar em todos"} onClick={() => setMais(v => !v)} ultimo={!mais && !(disponivel && onGuia)} />
       )}
-      {fase === "ok" && algoParaGerir && mais && (
+      {algoParaGerir && mais && (
         <>
-          {prefsLidas && consentimentoValido && outrasCats.map(([k, rot, sub]) => (
-            <LinhaConfig key={k} icone="bell" tipo="toggle" titulo={rot} sub={sub} ativo={!!categorias[k]} onToggle={() => alterarCategoria(k)} />
-          ))}
           {activos.map((d, i) => (
             <LinhaConfig key={String(wpIdDispositivo(d)) + i} icone="phone" titulo={rotuloDisp(d)} sub={subDisp(d)} onClick={() => !bloq.current && setDialogo({ tipo: "dispositivo", dispositivo: d })} />
           ))}
@@ -2968,15 +3657,29 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
         </>
       )}
       {fase === "ok" && disponivel && onGuia && (
-        <LinhaConfig icone="bulb" titulo="Como receber notificações no telemóvel" sub="Passo a passo" onClick={onGuia} ultimo />
+        <LinhaConfig icone="bulb" titulo="Como receber notificações" sub="Passo a passo" onClick={onGuia} ultimo />
       )}
 
       {dialogo && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 200, animation: "slideUp 0.25s ease" }}>
           <div style={{ width: "100%", maxWidth: 480, maxHeight: "90vh", overflowY: "auto", background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "28px 24px 40px" }}>
+            {dialogo.tipo === "canais" && prefs && (() => {
+              const t = NOTIF_PROPOSITOS[dialogo.qual];
+              const emailOk = prefs.emailVerificado && !!versaoEmail && prefs.canais.email.disponivel;
+              const wpOk = podeActivar && !!versaoWp && !noLimite && permissao !== "denied";
+              const wpMotivo = !disponivel ? "Indisponível neste momento." : !suportado ? "Este navegador não permite." : iosPorInstalar ? "No iPhone, adiciona primeiro a Klaco ao ecrã principal." : permissao === "denied" ? "Bloqueado nas definições do navegador." : noLimite ? "Limite de dispositivos atingido." : "Indisponível neste momento.";
+              return (<>
+                <div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 6 }}>{t.rot}</div>
+                <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.6, marginBottom: 16 }}>Onde autorizas o envio? Só enviamos pelos canais que escolheres agora. Podes mudar quando quiseres.</p>
+                {optCanal("web_push", "No telemóvel", wpOk ? "Avisos do navegador (Web Push)" : wpMotivo, !wpOk)}
+                {optCanal("email", "Por e-mail", emailOk ? "Para o e-mail da tua conta" : (prefs.emailVerificado ? "Indisponível neste momento." : "O teu e-mail ainda não está verificado."), !emailOk)}
+                {dialogo.qual === "diarias" && <p style={{ color: "#8A8070", fontSize: "0.78em", lineHeight: 1.5, margin: "0 0 14px" }}>O lembrete diário de gastos é enviado só para o telemóvel.</p>}
+                <button onClick={confirmarCanais} disabled={!!ocupado} style={{ ...S.btn, opacity: ocupado ? 0.6 : 1, marginBottom: 10 }}>{escolha.email || escolha.web_push ? "Autorizar e guardar" : "Guardar sem autorizar canais"}</button>
+              </>);
+            })()}
             {dialogo.tipo === "este" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar neste dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações neste telemóvel. As tuas escolhas ficam guardadas.</p><button onClick={() => desactivar(null)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
             {dialogo.tipo === "dispositivo" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar este dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>{rotuloDisp(dialogo.dispositivo)} deixa de receber notificações. Os outros dispositivos não mudam.</p><button onClick={() => desactivar(dialogo.dispositivo)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
-            {dialogo.tipo === "global" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar em todos os dispositivos?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações no telemóvel em todos os dispositivos. As notificações dentro da Klaco continuam a funcionar.</p><button onClick={() => revogar()} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar tudo</button></>)}
+            {dialogo.tipo === "global" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar em todos os dispositivos?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações no telemóvel em todos os dispositivos. As tuas escolhas ficam guardadas e as notificações dentro da Klaco continuam a funcionar.</p><button onClick={() => desactivarTodos()} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar tudo</button></>)}
             <button onClick={() => setDialogo(null)} style={{ width: "100%", background: "transparent", border: "1px solid #2A2A2A", borderRadius: 14, padding: "15px", color: "#E8E0D0", fontWeight: 700, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit" }}>Cancelar</button>
           </div>
         </div>
@@ -2985,7 +3688,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia, notif, onToggleNotif
   );
 }
 
-function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinicioOk = false, onReiniciar, onGuias, onToggleNotif, onBack, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste, pushCtx, onPushDisponivel, onGuiaPush }) {
+function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinicioOk = false, onReiniciar, onGuias, onBack, onAlterarPin, onConfigurarPin, onEliminarConta, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste, pushCtx, onPushDisponivel, onGuiaPush }) {
   const [mostrarSuporte, setMostrarSuporte] = useState(false);
   const [confirmarLogout, setConfirmarLogout] = useState(false);
   const [docLegal, setDocLegal] = useState(null);
@@ -3046,13 +3749,16 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
           <LinhaConfig icone="user" titulo="Editar os meus dados" sub="Nome, rendimento, datas e percentagens" onClick={onEditarDados} ultimo />
         </GrupoConfig>
 
-        {/* [DEV] Cada interruptor reflecte o consentimento. O backend só envia cada tipo a quem tem o respectivo consentimento ligado. */}
-        {pushCtx ? <NotificacoesPushSecao ctx={pushCtx} onDisponivel={onPushDisponivel} onGuia={onGuiaPush} notif={state} onToggleNotif={onToggleNotif} /> : (
-          <GrupoConfig titulo="NOTIFICAÇÕES">
-            <LinhaConfig icone="bell" tipo="toggle" titulo="Lembrete diário" sub="Lembra-te de registar os teus gastos e entradas." ativo={state.notifLembrete} onToggle={() => onToggleNotif("notifLembrete")} />
-            <LinhaConfig icone="megaphone" tipo="toggle" titulo="Novidades e promoções" sub="Ofertas e actualizações da Klaco." ativo={state.notifNovidades} onToggle={() => onToggleNotif("notifNovidades")} ultimo />
+        {(onAlterarPin || onConfigurarPin) && (
+          <GrupoConfig titulo="SEGURANÇA">
+            {onAlterarPin
+              ? <LinhaConfig icone="shield" titulo="Código de acesso" sub="Alterar o código de 4 dígitos" onClick={onAlterarPin} ultimo />
+              : <LinhaConfig icone="shield" titulo="Código de acesso seguro" sub="Definir o código de 4 dígitos" onClick={onConfigurarPin} ultimo />}
           </GrupoConfig>
         )}
+
+        {/* Notificações: dois interruptores lidos e gravados no servidor (nada em perfis.dados). */}
+        {pushCtx ? <NotificacoesPushSecao ctx={pushCtx} onDisponivel={onPushDisponivel} onGuia={onGuiaPush} /> : null}
 
         <GrupoConfig titulo="O TEU DINHEIRO">
           <LinhaConfig icone="list" titulo="Todas as despesas" sub="Ver, editar ou apagar" onClick={onVerDespesas} />
@@ -3072,6 +3778,11 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
           <LinhaConfig icone="book" titulo="Termos de Uso" sub="Como podes usar a Klaco" onClick={() => setDocLegal("termos")} />
           <LinhaConfig icone="refresh" titulo="Política de Reembolso" sub="Como desistir de um pagamento" onClick={() => setDocLegal("reembolso")} />
           <LinhaConfig icone="shield" titulo="Política de Segurança" sub="Como protegemos a tua conta" onClick={() => setDocLegal("seguranca")} ultimo />
+        </GrupoConfig>
+
+        {/* Eliminar conta: definitivo e separado de «Recomeçar vida financeira» (que só apaga o histórico). */}
+        <GrupoConfig>
+          <LinhaConfig icone="alert" tipo="perigo" titulo="Eliminar conta" sub="Apagar a tua conta de forma definitiva" onClick={onEliminarConta} ultimo />
         </GrupoConfig>
 
         {/* SAIR DA CONTA — visível, com confirmação antes de terminar a sessão */}
@@ -3706,16 +4417,17 @@ const GUIAS = [
   {
     // Só aparece quando o servidor indica o pagamento por referência (modo bai_paga). Abre sozinho no ecrã de
     // pagamento (semAuto: nunca no painel) e fica sempre acessível em «Como pagar?» e nas Definições.
-    id: "pagamento-referencia", versao: 2, funcionalidade: "pagamento-referencia", ecra: null, requer: "pagamentos", semAuto: true,
+    id: "pagamento-referencia", versao: 3, funcionalidade: "pagamento-referencia", ecra: null, requer: "pagamentos", semAuto: true,
     titulo: "Como pagar por referência",
     descricao: "Do plano à confirmação, passo a passo.",
     passos: [
       { titulo: "1. Escolhe o plano", texto: "Escolhe entre o plano Mensal e o Anual. Os valores mostrados vêm sempre do servidor da Klaco." },
-      { titulo: "2. Gera ou recupera a referência", texto: "Toca em «Gerar referência». Se já tiveres uma por pagar, a Klaco mostra essa mesma referência em vez de criar outra." },
-      { titulo: "3. Copia a entidade e a referência", texto: "Vês o plano, o valor a pagar, o beneficiário, a entidade e a referência. Usa os botões «Copiar»: a referência é um texto e os zeros do início contam." },
+      { titulo: "2. Gera ou recupera a referência", texto: "Toca em «Gerar referência» uma só vez. Se já tiveres uma por pagar, a Klaco mostra essa mesma referência em vez de criar outra. Nunca geramos uma nova enquanto houver uma referência activa ou um resultado por confirmar." },
+      { titulo: "3. Copia a entidade e a referência", texto: "Vês o plano, o valor a pagar, o beneficiário, a entidade e a referência. Usa os botões «Copiar» (a referência é um texto e os zeros do início contam). Só se pode copiar uma referência válida: paga, expirada, cancelada, falhada ou com validade por confirmar não se copia." },
       { titulo: "4. Faz o pagamento", texto: "Paga o valor exacto num canal que aceite pagamentos por referência, com a entidade e a referência que copiaste. A validade da referência aparece em letra pequena." },
       { titulo: "5. Aguarda a confirmação automática", texto: "Não precisas de enviar comprovativo. A Klaco verifica sozinha enquanto estás neste ecrã. Quando o pagamento for confirmado, aparece «Pagamento confirmado» com a nova validade e abres o Dashboard." },
-      { titulo: "6. Se saíres do ecrã", texto: "Volta a abrir o pagamento: a referência por pagar aparece de novo. Se mudares de plano com uma referência pendente, a Klaco mantém a referência existente." },
+      { titulo: "6. Se saíres do ecrã", texto: "Volta a abrir o pagamento: a referência por pagar aparece de novo, mesmo depois de actualizares ou reabrires a aplicação. Se mudares de plano com uma referência pendente, a Klaco mantém a referência existente." },
+      { titulo: "Se falhar a ligação", texto: "Uma falha de ligação não quer dizer que não tens pagamento. Nesse caso mostramos «Consultar estado» e não geramos outra referência até o servidor confirmar." },
       { titulo: "7. Se a referência expirar", texto: "Passada a validade, a Klaco confirma primeiro com o servidor. Só depois de a referência ficar encerrada podes gerar uma nova. Não pagues uma referência expirada." },
       { titulo: "8. Precisas de ajuda?", texto: "Em Definições encontras os contactos do suporte da Klaco." },
     ],
@@ -3740,24 +4452,55 @@ const GUIAS = [
   },
   {
     // Só se abre à mão (Definições → Notificações, ou Guias): disponível quando o servidor tem o Web Push disponível.
-    id: "notificacoes-push", versao: 2, funcionalidade: "notificacoes-push", ecra: "settings", requer: "web-push", semAuto: true,
-    titulo: "Como receber notificações no telemóvel",
-    descricao: "Escolher o que recebes e permitir os avisos neste telemóvel.",
+    id: "notificacoes", versao: 1, funcionalidade: "notificacoes", ecra: "settings", requer: "web-push", semAuto: true,
+    titulo: "Como funcionam as notificações",
+    descricao: "Dois interruptores e a tua autorização, canal a canal.",
     passos: [
-      { titulo: "Escolhe o que queres receber",
-        texto: "Em Definições, na secção Notificações, liga o Lembrete diário e as Novidades e promoções, conforme preferires. Podes mudar quando quiseres." },
-      { titulo: "Toca em «Permitir notificações»",
-        texto: "Em baixo, toca em «Permitir notificações». O telemóvel vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas no botão." },
+      { titulo: "Dois interruptores",
+        texto: "Em Definições, na secção Notificações, tens «Notificações diárias» (lembretes, alertas e actualizações da tua conta) e «Novidades e promoções» (novidades, ofertas e campanhas do Klaco). Não há mais interruptores." },
+      { titulo: "Tu decides por onde",
+        texto: "Quando ligas um interruptor, perguntamos por onde queres receber: no telemóvel e/ou por e-mail. Só enviamos pelo que autorizares nesse momento. Nada é ligado sozinho." },
+      { titulo: "No telemóvel",
+        texto: "Se escolheres o telemóvel, o navegador vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas para autorizar. Se já tinhas um interruptor ligado, toca em «Permitir notificações»." },
       { titulo: "No iPhone",
-        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: abre a Klaco no Safari, toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone, vai a Definições e toca em «Permitir notificações»." },
+        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: abre a Klaco no Safari, toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e autoriza." },
       { titulo: "Se tocaste em «Não permitir»",
-        texto: "O telemóvel deixa de perguntar. Para voltares a receber, abre as definições do site no navegador e permite as notificações da Klaco. Depois volta a Definições e toca em «Permitir notificações»." },
-      { titulo: "Mais opções",
-        texto: "Depois de permitires, em «Mais opções» podes escolher outros avisos (alertas, objectivos, subscrição, pagamentos e convites), ver os teus dispositivos e desactivar qualquer um. A escolha vale para todos os teus dispositivos." },
-      { titulo: "Privacidade",
-        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros: só dizem que tens algo novo. Ao tocares, abres a Klaco e vês os detalhes lá dentro, com a tua conta." },
-      { titulo: "Desactivar",
-        texto: "Toca em «Desactivar neste dispositivo» para parar só neste telemóvel, ou em «Mais opções» para desactivar em todos. As notificações dentro da Klaco (o sino) continuam a funcionar." },
+        texto: "O telemóvel deixa de perguntar. Para voltares a receber, abre as definições do site no navegador e permite as notificações da Klaco. Depois volta a Definições." },
+      { titulo: "Por e-mail",
+        texto: "O e-mail só fica disponível quando o teu endereço está verificado." },
+      { titulo: "O que chega por onde",
+        texto: "O lembrete diário de gastos chega só ao telemóvel. Alertas financeiros, objectivos, subscrição, pagamentos e convites chegam por e-mail e/ou telemóvel, conforme autorizaste. Novidades e promoções têm uma autorização própria." },
+      { titulo: "Comunicações essenciais",
+        texto: "Os avisos essenciais sobre a tua conta e a tua segurança não dependem destes dois interruptores." },
+      { titulo: "Privacidade e como parar",
+        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros. Para parar, desliga o interruptor, ou toca em «Desactivar neste dispositivo». As notificações dentro da Klaco (o sino) continuam a funcionar." },
+    ],
+  },
+  {
+    // Só aparece para quem já usa o código validado no servidor. Abre-se à mão (Guias, ou «Como funciona» no ecrã do código).
+    id: "seguranca-pin", versao: 1, funcionalidade: "seguranca-pin", ecra: "settings", requer: "pin-seguro", semAuto: true,
+    titulo: "O teu código de acesso",
+    descricao: "Como funciona, como alterar e como recuperar.",
+    passos: [
+      { titulo: "Um código de 4 dígitos", texto: "O código protege a abertura da Klaco neste telemóvel. É validado no servidor da Klaco e não fica guardado no telemóvel nem nos teus dados." },
+      { titulo: "Cinco tentativas", texto: "Tens cinco tentativas. Depois disso, o código fica bloqueado durante 15 minutos e vês a hora a partir da qual podes tentar de novo." },
+      { titulo: "Alterar o código", texto: "Em Definições, toca em «Código de acesso». Enviamos um código de 8 dígitos para o e-mail da tua conta e depois escolhes o código novo, duas vezes." },
+      { titulo: "Esqueci o código", texto: "No ecrã do código, toca em «Esqueci o meu código». O processo é o mesmo, por e-mail. A recuperação não é feita por SMS." },
+      { titulo: "Impressão digital e rosto", texto: "Se já usas a impressão digital ou o rosto para abrir a Klaco, isso continua a funcionar como antes." },
+    ],
+  },
+  {
+    // Só aparece quando o servidor indica que a eliminação de conta está disponível. Abre-se à mão.
+    id: "eliminacao-conta", versao: 1, funcionalidade: "eliminacao-conta", ecra: "settings", requer: "eliminacao", semAuto: true,
+    titulo: "Eliminar a tua conta",
+    descricao: "O que acontece e como é confirmado.",
+    passos: [
+      { titulo: "Onde está", texto: "Em Definições, «Eliminar conta». É diferente de «Recomeçar vida financeira», que só apaga o histórico e mantém a tua conta." },
+      { titulo: "É definitivo", texto: "Depois de eliminada, perdes o acesso à Klaco e aos teus dados. Não é possível desfazer." },
+      { titulo: "Subscrição e reembolso", texto: "Se tens uma subscrição activa, deixas de a poder usar. Não há reembolso automático." },
+      { titulo: "Registos legais", texto: "Alguns registos podem ser conservados por obrigações legais." },
+      { titulo: "Confirmação", texto: "Confirmas que percebes as consequências, damos-te um código por e-mail e só depois a conta é eliminada. Se a tua entrada não for recente, pedimos primeiro um código de confirmação de que és tu." },
+      { titulo: "Se não houver confirmação", texto: "Só dizemos que a conta foi eliminada quando o servidor o confirma. Se não conseguirmos confirmar, não repitas: consulta o estado ou fala com o suporte." },
     ],
   },
   {
@@ -3781,12 +4524,14 @@ const GUIAS = [
 // (modo bai_paga), convites (programa disponível) e administração (is_admin confirmado).
 // Também conforme a condição oficial do utilizador: administradores não vêem o guia de pagamento (não pagam) e quem «requer
 // verificação» não vê o dos convites.
-const guiasDisponiveis = ({ reinicioOk, pagamentosOk, convitesOk, admin, condicao, webPushOk }) => GUIAS.filter(g => !g.requer
+const guiasDisponiveis = ({ reinicioOk, pagamentosOk, convitesOk, admin, condicao, webPushOk, pinSeguroOk, eliminacaoOk }) => GUIAS.filter(g => !g.requer
   || (g.requer === "reinicio" && !!reinicioOk)
   || (g.requer === "pagamentos" && !!pagamentosOk && !admin && condicao !== "administrador")
   || (g.requer === "convites" && !!convitesOk && condicao !== "requer_verificacao")
   || (g.requer === "admin" && !!admin)
-  || (g.requer === "web-push" && !!webPushOk));
+  || (g.requer === "web-push" && !!webPushOk)
+  || (g.requer === "pin-seguro" && !!pinSeguroOk)
+  || (g.requer === "eliminacao" && !!eliminacaoOk));
 // Ordem nas Definições: acesso terminado → pagamento primeiro; acesso por recompensa → convites primeiro.
 const ordenarGuias = (lista, condicao) => {
   const prio = (g) => (["trial_terminado", "acesso_expirado", "trial_activo", "subscricao_activa"].includes(condicao) && g.id === "pagamento-referencia") ? 0
@@ -4730,6 +5475,8 @@ const ESTADO_PAGAMENTO = {
   falhado: { txt: "Pagamento falhado", cor: "#EF4444" }, cancelado: { txt: "Pedido cancelado", cor: "#EF4444" },
 };
 const estadoAberto = (e) => e === "a_criar" || e === "pendente";
+const expiraValida = (p) => { const t = p && typeof p.expira_em === "string" ? Date.parse(p.expira_em) : NaN; return Number.isFinite(t) && t > Date.now(); };
+const refCopiavel = (p, aguardaExp) => !!p && estadoAberto(p.estado) && !aguardaExp && expiraValida(p);
 function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onAtualizarCfg }) {
   const [pedido, setPedido] = useState(null);
   const [aviso, setAviso] = useState(null);          // { tipo: "ok" | "info" | "erro", texto }
@@ -4737,11 +5484,19 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
   const [incerto, setIncerto] = useState(false);     // resposta incerta: só se consulta, não se gera outra
   const [aguardaExp, setAguardaExp] = useState(false);
   const [copiado, setCopiado] = useState(null);
-  const [aProcurar, setAProcurar] = useState(!!(cfg.tem_pagamento_bai_paga_pendente || cfg.pedido_bai_paga_pendente || cfg.pode_recuperar_referencia_existente));
+  const [aProcurar, setAProcurar] = useState(true);   // ao abrir, consulta-se sempre o pedido existente antes de oferecer «Gerar»
+  const verificado = useRef(false);                   // só depois de uma consulta conclusiva se pode oferecer «Gerar»
+  const conclusivoRef = useRef(false);                // a última consulta (ou criação) foi conclusiva: condição para criar e copiar
+  const [conclusivo, setConclusivoSt] = useState(false);
+  const [ocupadoSt, setOcupadoSt] = useState(false);  // consulta ou operação em curso (qualquer uma)
+  const marcarConclusivo = (v) => { conclusivoRef.current = v; verificado.current = v; setConclusivoSt(v); };
+  const ocupar = (v) => { emVoo.current = v; if (vivo.current) setOcupadoSt(v); };
+  const cfgPendente = !!(cfg.tem_pagamento_bai_paga_pendente || cfg.pedido_bai_paga_pendente);
   const vivo = useRef(true);
   const emVoo = useRef(false);
   const confirmou = useRef(false);
   const pedidoRef = useRef(null); pedidoRef.current = pedido;
+  const aguardaExpRef = useRef(false);
   const onConfirmadoRef = useRef(onConfirmado); onConfirmadoRef.current = onConfirmado;
   const onAtualizarCfgRef = useRef(onAtualizarCfg); onAtualizarCfgRef.current = onAtualizarCfg;
   const valido = (r) => vivo.current && (!r.uid || r.uid === uid); // resposta de outra sessão/conta é ignorada
@@ -4763,22 +5518,33 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
   };
   const consultar = async (manual) => {
     if (emVoo.current) return;
-    emVoo.current = true; if (manual) { setAOcupar(true); setAviso(null); }
+    ocupar(true); if (manual) { setAOcupar(true); setAviso(null); }
+    marcarConclusivo(false);                          // nova consulta: a confirmação anterior deixa de valer
     try {
       const p = pedidoRef.current;
       const r = await pagConsultar(p && p.pagamento_id ? { modo: "individual", pagamento_id: p.pagamento_id } : { modo: "actual" });
       if (!valido(r)) return;
       const i = interpretarPedido(r);
-      // Sem resposta (rede, timeout, 503): a referência não foi alterada. Na consulta automática não se mostra erro nem se muda nada.
-      if (i.tipo === "incerto" || i.tipo === "indisponivel") { if (manual) setAviso({ tipo: "erro", texto: i.tipo === "indisponivel" ? "O servidor está temporariamente indisponível. A tua referência não foi alterada; tenta consultar daqui a pouco." : "Sem resposta do servidor. A tua referência não foi alterada; tenta consultar de novo." }); return; }
-      setIncerto(false);
+      // Qualquer incerteza (rede, timeout, 503, resposta incompleta, resultado desconhecido, erro, sessão) bloqueia já a criação e a cópia.
+      // Só são conclusivos os resultados explícitos: referência (estado conhecido), pago, aguardar, encerrado e sem_pedido.
+      const conclusivoTipo = ["referencia", "pago", "aguardar", "encerrado", "sem_pedido"].includes(i.tipo);
+      const semPedidoSuspeito = i.tipo === "sem_pedido" && (cfgPendente || (pedidoRef.current && estadoAberto(pedidoRef.current.estado)));   // o servidor diz que há pedido: resposta incompleta, não «sem pagamento»
+      if (!conclusivoTipo || semPedidoSuspeito) {
+        setIncerto(true);
+        setAviso({ tipo: "erro", texto: i.tipo === "sessao" && i.mensagem ? i.mensagem : "Não conseguimos confirmar o estado do teu pagamento. Consulta o estado antes de gerares outra referência ou de copiares os dados." });
+        return;
+      }
+      marcarConclusivo(true); setIncerto(false);
       if (i.tipo === "sem_pedido") { if (!pedidoRef.current) setAviso({ tipo: "info", texto: "Não tens nenhuma referência por pagar." }); return; }
       aplicar(i);
-    } finally { emVoo.current = false; if (vivo.current) { setAOcupar(false); setAProcurar(false); } }
+    } finally { ocupar(false); if (vivo.current) { setAOcupar(false); setAProcurar(false); } }
   };
   const gerar = async () => {
-    if (emVoo.current || incerto) return;
-    emVoo.current = true; setAOcupar(true); setAviso(null);
+    if (emVoo.current || incerto || !verificado.current || !conclusivoRef.current || cfg.pode_criar_referencia !== true) return;   // bloqueio síncrono: só uma operação de cada vez
+    const existente = pedidoRef.current;
+    if (existente && !(["expirado", "falhado", "cancelado"].includes(existente.estado))) return;   // há referência activa, paga ou por confirmar
+    ocupar(true); setAOcupar(true); setAviso(null);
+    marcarConclusivo(false);
     try {
       const r = await pagCriarReferencia(plano);
       if (!valido(r)) return;
@@ -4792,14 +5558,16 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
         if (ic.tipo === "referencia" || ic.tipo === "pago" || ic.tipo === "aguardar") i = ic;
         else if (ic.tipo === "sem_pedido" || ic.tipo === "encerrado") {
           // O servidor confirma que não existe pedido aberto: só então se volta a oferecer «Gerar».
+          marcarConclusivo(true);
           setAviso({ tipo: "info", texto: i.tipo === "indisponivel" ? (i.mensagem || "O pagamento por referência está temporariamente indisponível. Não foi criada nenhuma referência; tenta daqui a pouco.") : "Não foi criada nenhuma referência. Podes tentar de novo." });
           return;
         }
         else { setIncerto(true); setAviso({ tipo: "erro", texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo." }); return; }
       }
-      setIncerto(false);
+      if (!["referencia", "pago", "aguardar"].includes(i.tipo)) { setIncerto(true); setAviso({ tipo: "erro", texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo." }); return; }
+      marcarConclusivo(true); setIncerto(false);
       aplicar(i);
-    } finally { emVoo.current = false; if (vivo.current) setAOcupar(false); }
+    } finally { ocupar(false); if (vivo.current) setAOcupar(false); }
   };
   const consultarRef = useRef(null); consultarRef.current = consultar;
   const procurarAoAbrir = useRef(aProcurar);
@@ -4820,15 +5588,26 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
   }, [idPedido, aberto]);
 
   const copiar = async (chave, texto) => {
+    if (!refCopiavel(pedidoRef.current, aguardaExpRef.current) || !conclusivoRef.current || emVoo.current) return;   // validade verificada no momento do toque, não só ao desenhar
     let ok = false;
     try { await navigator.clipboard.writeText(String(texto)); ok = true; } catch (e) {}
     if (!ok) { try { const ta = document.createElement("textarea"); ta.value = String(texto); document.body.appendChild(ta); ta.select(); ok = document.execCommand("copy"); document.body.removeChild(ta); } catch (e) {} }
     if (ok) { setCopiado(chave); setTimeout(() => { if (vivo.current) setCopiado(null); }, 2000); }
   };
 
-  const expiraPassou = pedido && pedido.expira_em && estadoAberto(pedido.estado) && new Date(pedido.expira_em).getTime() < Date.now();
+  const [, refrescar] = useState(0);
+  const expiraEm = pedido && typeof pedido.expira_em === "string" ? Date.parse(pedido.expira_em) : NaN;
+  useEffect(() => {   // redesenha quando a validade termina, para os botões «Copiar» deixarem de aparecer
+    if (!Number.isFinite(expiraEm) || expiraEm <= Date.now()) return;
+    const id = setTimeout(() => refrescar(n => n + 1), Math.min(2147483000, expiraEm - Date.now() + 200));
+    return () => clearTimeout(id);
+  }, [expiraEm]);
+  aguardaExpRef.current = aguardaExp;
+  const expiraPassou = !!pedido && estadoAberto(pedido.estado) && !expiraValida(pedido);
   const emEspera = !!pedido && estadoAberto(pedido.estado) && (aguardaExp || expiraPassou);
-  const referenciaValida = !!pedido && (estadoAberto(pedido.estado) || pedido.estado === "pago");
+  const referenciaValida = refCopiavel(pedido, aguardaExp) && (conclusivo || ocupadoSt);   // inconclusiva ⇒ nada para copiar; durante uma consulta fica visível mas desactivada
+  const copiarAgora = referenciaValida && conclusivo && !ocupadoSt;   // só se copia uma referência válida (nunca paga, expirada, cancelada, falhada, inconclusiva ou sem data de validade)
+  const referenciaInvalida = !!pedido && ["expirado", "falhado", "cancelado"].includes(pedido.estado);
   const podeNova = !pedido || ["expirado", "falhado", "cancelado"].includes(pedido.estado);
   // O plano e o valor mostrados são os do pedido existente (se o cliente mudou de plano com uma referência pendente, não se troca).
   const planoMostrado = pedido && (pedido.plano === "anual" || pedido.plano === "mensal") ? pedido.plano : plano;
@@ -4843,7 +5622,7 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
     </div>
   );
   const btnCopiar = (chave, texto) => (
-    <button onClick={() => copiar(chave, texto)} style={{ marginLeft: 8, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 8, padding: "4px 10px", color: "#F59E0B", fontSize: "0.72em", cursor: "pointer", fontFamily: "inherit" }}>
+    <button onClick={() => copiar(chave, texto)} disabled={!copiarAgora} style={{ opacity: copiarAgora ? 1 : 0.4, marginLeft: 8, background: "transparent", border: "1px solid #2A2A2A", borderRadius: 8, padding: "4px 10px", color: "#F59E0B", fontSize: "0.72em", cursor: "pointer", fontFamily: "inherit" }}>
       {copiado === chave ? "Copiado" : "Copiar"}
     </button>
   );
@@ -4883,7 +5662,7 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
               <Linha rot="Beneficiário">JEZ CONSULTORIA</Linha>
               <Linha rot="Entidade"><span>{pedido.entidade != null ? String(pedido.entidade) : "—"}</span>{referenciaValida && pedido.entidade != null && btnCopiar("ent", pedido.entidade)}</Linha>
               <Linha rot="Referência">
-                <span style={referenciaValida ? { letterSpacing: "0.04em" } : { textDecoration: "line-through", color: "#6A6255" }}>{pedido.referencia_numero != null ? String(pedido.referencia_numero) : "—"}</span>
+                <span style={referenciaInvalida ? { textDecoration: "line-through", color: "#6A6255" } : { letterSpacing: "0.04em" }}>{pedido.referencia_numero != null ? String(pedido.referencia_numero) : "—"}</span>
                 {referenciaValida && pedido.referencia_numero != null && btnCopiar("ref", pedido.referencia_numero)}
               </Linha>
               {pedido.expira_em && (
@@ -5966,52 +6745,6 @@ function AvaliacaoModal({ onEnviar, onFechar, avaliacaoAnterior }) {
   );
 }
 
-function NotifConsentModal({ onGuardar }) {
-  const [lembrete, setLembrete] = useState(false);
-  const [novidades, setNovidades] = useState(false);
-
-  const Check = ({ ativo }) => (
-    <div style={{ width: 24, height: 24, borderRadius: 7, border: `2px solid ${ativo ? "#F59E0B" : "#3A3A3A"}`, background: ativo ? "#F59E0B" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.15s" }}>
-      {ativo && <Icone nome="check" size={12} color="#000" sw={3.2} />}
-    </div>
-  );
-
-  return (
-    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.88)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 250, animation: "slideUp 0.3s ease" }}>
-      <div style={{ width: "100%", maxWidth: 480, background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "28px 24px 36px" }}>
-        <div style={{ marginBottom: 8 }}><Sol size={30} /></div>
-        <div style={{ fontSize: "1.2em", fontWeight: 800, color: "#E8E0D0", marginBottom: 6 }}>Como queres que a Klaco fale contigo?</div>
-        <p style={{ fontSize: "0.86em", color: "#8A8070", marginBottom: 22, lineHeight: 1.5 }}>
-          Escolhe o que preferes receber. Podes mudar isto quando quiseres nas Definições.
-        </p>
-
-        <button onClick={() => setLembrete(v => !v)}
-          style={{ width: "100%", display: "flex", alignItems: "center", gap: 14, background: lembrete ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${lembrete ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 14, padding: "16px", cursor: "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 12 }}>
-          <Check ativo={lembrete} />
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: "0.95em", fontWeight: 700, color: "#E8E0D0" }}>Lembrete diário</div>
-            <div style={{ fontSize: "0.8em", color: "#8A8070", marginTop: 2 }}>Saber quanto podes gastar hoje</div>
-          </div>
-        </button>
-
-        <button onClick={() => setNovidades(v => !v)}
-          style={{ width: "100%", display: "flex", alignItems: "center", gap: 14, background: novidades ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${novidades ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 14, padding: "16px", cursor: "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 22 }}>
-          <Check ativo={novidades} />
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: "0.95em", fontWeight: 700, color: "#E8E0D0" }}>Novidades e promoções</div>
-            <div style={{ fontSize: "0.8em", color: "#8A8070", marginTop: 2 }}>Ofertas e atualizações da Klaco</div>
-          </div>
-        </button>
-
-        <button onClick={() => onGuardar({ lembrete, novidades })} style={S.btn}>Guardar</button>
-        <p style={{ fontSize: "0.74em", color: "#9F9582", textAlign: "center", marginTop: 12, lineHeight: 1.4 }}>
-          Se não escolheres nada, não recebes notificações. Sem problema.
-        </p>
-      </div>
-    </div>
-  );
-}
-
 const INIT = {
   conta: false,        // true depois de criar conta / entrar
   email: "",
@@ -6793,7 +7526,6 @@ export default function App() {
   const [termosVerif, setTermosVerif] = useState({ estado: "a_verificar", versao: null, uid: null });
   const [termosTentativa, setTermosTentativa] = useState(0);         // "Tentar de novo" / depois de aceitar
   const [docsLegaisVigentes, setDocsLegaisVigentes] = useState(DOCS_LEGAIS);
-  const lembreteDiarioPara = useRef(null); // "userId|AAAA-MM-DD" já tratado nesta sessão
   const [notificacoes, setNotificacoes] = useState([]);           // lista vinda de public.notificacoes
   const [mostrarNotificacoes, setMostrarNotificacoes] = useState(false);
   const lembretesExecutadosPara = useRef(null); // userId para o qual gerar-lembretes já correu nesta sessão
@@ -6821,6 +7553,11 @@ export default function App() {
   const [aTentarPerfil, setATentarPerfil] = useState(false);
   const tentarPerfilRef = useRef(null);
   const [perfilLido, setPerfilLido] = useState(false); // o perfil foi lido do servidor (condição para mostrar os guias)
+  // Segurança do PIN (servidor): estado individual (klaco_pin_estado), conta que já passou o PIN nesta sessão e fluxo de recuperação.
+  const [pinSrv, setPinSrv] = useState({ estado: "a_carregar", dados: null, uid: null });
+  const [pinSessaoOk, setPinSessaoOk] = useState(null);
+  const [pinFluxo, setPinFluxo] = useState(null);           // null | "recuperar_pin"
+  const [eliminacaoOk, setEliminacaoOk] = useState(false);  // o servidor diz que a eliminação de conta está disponível (só para o guia)
   // Estado OFICIAL do servidor, sempre ligado ao utilizador a quem pertence (uid): configuração de pagamentos,
   // condição de acesso e programa de convites. Nada disto vem da cache nem do estado local.
   const [cfgPag, setCfgPag] = useState({ estado: "a_carregar", dados: null, uid: null });
@@ -7146,14 +7883,6 @@ export default function App() {
     setState(prev => ({ ...prev, dicaRegistoMostrada: true }));
   };
 
-  const handleToggleNotif = (chave) => {
-    setState(prev => ({ ...prev, [chave]: !prev[chave] }));
-  };
-
-  const handleNotifConsent = ({ lembrete, novidades }) => {
-    setState(prev => ({ ...prev, notifLembrete: lembrete, notifNovidades: novidades, notifPerguntado: true }));
-  };
-
   // Reinício por confirmar (registado antes da RPC): depois de um refresh, suspende as gravações e abre o ecrã do
   // reinício, que confirma no servidor com o MESMO identificador e a MESMA revisão.
   const restaurarReinicioPendente = (uid) => {
@@ -7181,6 +7910,7 @@ export default function App() {
     cargaRef.current = true;                       // estado vindo do servidor → cache sincronizado
     // Sem "prev": nada do estado/cache anterior (possivelmente de outra conta) passa para esta conta.
     setState(() => estadoDoServidor(null, perfil, dados, contaInfo, { conta: true, ...(login ? { email } : (perfil.email ? { email: perfil.email } : {})) }));
+    if (login && perfil.id) setPinSessaoOk(perfil.id);   // acabou de entrar com o código de confirmação: não pede o PIN a seguir
     if (dados && dados.setup) {
       if (!login && dados.pin) setBloqueado(true);
       setScreen("dashboard");
@@ -7257,6 +7987,7 @@ export default function App() {
     if (conviteTimer.current) { clearTimeout(conviteTimer.current); conviteTimer.current = null; }
     conviteTentativas.current = 0; registoConviteEmCurso.current = false;
     setConvite({ estado: "a_carregar", uid: null, codigo: null, saldo: null }); refConviteElegivel.current = null;
+    setPinSrv({ estado: "a_carregar", dados: null, uid: null }); setPinSessaoOk(null); setPinFluxo(null); setEliminacaoOk(false);
     setUserId(null);
     try { if (uidSaida && !cacheProtegido.has(uidSaida)) window.localStorage.removeItem(chaveCache(uidSaida)); } catch (e) {}
     setState(INIT);
@@ -7334,10 +8065,61 @@ export default function App() {
     // [DEV] Integrar WebAuthn (navigator.credentials) para desbloqueio biométrico real.
     //   Aqui, se ativa, desbloqueia. A verificação real é feita pelo dispositivo.
     setBloqueado(false);
+    setPinSessaoOk(userIdRef.current);
+  };
+  // Conta eliminada (confirmada pelo servidor): termina a sessão (só local, sem rede) e limpa os dados locais desta conta.
+  const handleContaEliminada = async () => {
+    const uid = userIdRef.current;
+    try { await supabase.auth.signOut({ scope: "local" }); } catch (e) {}
+    limparSessaoLocal();
+    try {
+      const chaves = [];
+      for (let i = 0; i < window.localStorage.length; i++) { const k = window.localStorage.key(i); if (k && uid && k.indexOf("klaco") === 0 && k.indexOf(uid) !== -1) chaves.push(k); }
+      chaves.forEach(k => window.localStorage.removeItem(k));
+      const dono = wpLerDono(); if (dono && dono.uid === uid) wpLimparDono();
+      window.sessionStorage.removeItem("klaco_screen");
+    } catch (e) {}
   };
 
   // Valida, depois de cada await, que a sessão e o utilizador continuam os mesmos (também nos blocos finally).
   const mesmaSessao = (uid, sessao) => sessao === sessaoId.current && uid === userIdRef.current;
+  // Estado do PIN no servidor. Uma leitura falhada nunca vale como «sem PIN» nem como «não migrado».
+  const carregarPin = async () => {
+    const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid) return null;
+    const r = await pinEstadoLer();
+    if (!mesmaSessao(uid, sessao) || (r.uid && r.uid !== uid)) return null;
+    setPinSrv(r.estado === "ok" ? { estado: "ok", dados: r.dados, uid } : { estado: "erro", dados: null, uid });   // uma consulta falhada invalida o estado anterior
+    return r;
+  };
+  // Validação do PIN no servidor (utilizadores migrados). Nunca recorre ao PIN antigo, nem quando a validação falha.
+  const validarPinApp = async (pin) => {
+    const uid = userIdRef.current; const sessao = sessaoId.current;
+    const r = await pinValidarSrv(pin);
+    if (!mesmaSessao(uid, sessao) || (r.uid && r.uid !== uid)) return { tipo: "descartada" };
+    if (r.tipo === "ok") return { tipo: "ok" };
+    if (r.tipo === "errado" || r.tipo === "bloqueado") setPinSrv(prev => (prev.uid === uid && prev.estado === "ok") ? { ...prev, dados: { ...prev.dados, bloqueado: r.tipo === "bloqueado", bloqueado_ate: r.bloqueadoAte, tentativas_restantes: r.restantes } } : prev);
+    carregarPin();                                              // tentativas e bloqueio oficiais do servidor
+    if (r.tipo === "bloqueado") return { tipo: "bloqueado" };
+    if (r.tipo === "errado") return { tipo: "errado", msg: "Código errado. Tenta de novo." };
+    if (r.tipo === "nao_configurado") return { tipo: "erro", msg: "O teu código seguro ainda não está configurado." };
+    if (r.tipo === "desactivado") return { tipo: "erro", msg: "O código seguro não está disponível neste momento." };
+    if (r.tipo === "rede") return { tipo: "rede", msg: "Sem ligação ao servidor. Tenta de novo." };
+    if (r.tipo === "sessao") return { tipo: "sessao", msg: "A tua sessão terminou. Entra de novo." };
+    return { tipo: "erro", msg: "Não foi possível validar o código. Tenta de novo." };
+  };
+  useEffect(() => {
+    if (!userId || aCarregar || !authReady || !perfilLido || !state.setup) return;
+    setPinSrv(prev => prev.uid === userId ? prev : { estado: "a_carregar", dados: null, uid: userId });
+    carregarPin();
+    // eslint-disable-next-line
+  }, [userId, aCarregar, authReady, perfilLido, state.setup]);
+  // Disponibilidade da eliminação de conta (só para mostrar o guia nas Definições).
+  useEffect(() => {
+    if (!userId || !perfilLido || !state.setup || !["settings", "guias"].includes(screen)) return;
+    let vivo = true; const uid = userId;
+    segChamar("estado").then(r => { if (vivo && (!r.uid || r.uid === uid)) setEliminacaoOk(r.tipo === "ok" && r.dados.eliminacao_disponivel === true && r.dados.eliminacao_email_disponivel === true && r.dados.eliminacao_execucao_disponivel === true); }).catch(() => {});
+    return () => { vivo = false; };
+  }, [userId, perfilLido, state.setup, screen]);
   const carregarCfgPag = async () => {
     const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid) return;
     setCfgPag(prev => (prev.uid === uid && prev.estado === "ok") ? prev : { estado: "a_carregar", dados: null, uid });
@@ -7759,7 +8541,7 @@ export default function App() {
   const continuarPagRef = useRef(null);
   const [mostrarPagarJa, setMostrarPagarJa] = useState(false);   // ecrã de pagamento antecipado (durante teste)
   const [mostrarParabens, setMostrarParabens] = useState(false); // "Parabéns, tens acesso" após ativação
-  const [webPushOk, setWebPushOk] = useState(false);   // o servidor diz que o Web Push está disponível (guia «notificacoes-push»)
+  const [webPushOk, setWebPushOk] = useState(false);   // o servidor diz que o Web Push está disponível (guia «notificacoes»)
   const [abrirNotifPendente, setAbrirNotifPendente] = useState(() => { try { return new URLSearchParams(window.location.search).get("abrir") === "notificacoes"; } catch (e) { return false; } });
   const [guiaAtivo, setGuiaAtivo] = useState(null);   // guia aberto agora: { id, modo: "auto" | "manual", voltarA? }
   const [guiasSessao, setGuiasSessao] = useState({});
@@ -7868,27 +8650,6 @@ export default function App() {
     reinicioDisponivelNoServidor().then(ok => { if (vivo) setReinicioOk(ok); });
     return () => { vivo = false; };
   }, [userId, aCarregar, authReady, state.setup, termosVerif.estado, termosVerif.uid]);
-
-  // Lembrete diário INTERNO: uma vez por dia (Africa/Luanda), só com o consentimento ligado, só com
-  // o plano configurado e o período em curso confirmado. Usa o mesmo cálculo do dashboard.
-  // O servidor volta a verificar o consentimento e impede duplicados (chave_evento por dia).
-  useEffect(() => {
-    if (!userId || aCarregar || !authReady || !state.setup || !state.notifLembrete) return;
-    if (cicloPorConfirmar || finApp.aguardaPrimeiroPagamento) return;
-    const chave = `${userId}|${finApp.hoje}`;
-    if (lembreteDiarioPara.current === chave) return;
-    lembreteDiarioPara.current = chave;
-    const valor = Math.max(0, Math.floor(finApp.limiteDiario));
-    // Aguarda a gravação do estado (debounce de 1,2 s) para o servidor ler o consentimento actual.
-    const t = setTimeout(async () => {
-      const r = await registarLembreteDiario(valor);
-      if (r && (r.criada || r.gerido_pelo_novo_motor === true)) {
-        const lista = await carregarNotificacoes(userId);
-        if (lista) setNotificacoes(lista);
-      }
-    }, 2500);
-    return () => clearTimeout(t);
-  }, [userId, aCarregar, authReady, state.setup, state.notifLembrete, cicloPorConfirmar, finApp.aguardaPrimeiroPagamento, finApp.hoje, finApp.limiteDiario]);
 
   // Ao voltar à app, atualiza a lista (ex.: pagamento aprovado entretanto).
   useEffect(() => {
@@ -8037,6 +8798,7 @@ export default function App() {
     }
   };
   enviarGuiasRef.current = enviarGuiasPendentes;
+  const pinMigradoGuia = pinSrv.uid === userId && pinSrv.estado === "ok" && pinSrv.dados.pin_migrado === true && pinSrv.dados.pin_seguro_disponivel === true;
   const guiasVistos = () => {
     const r = { ...(state.guiasVisualizados || {}) };
     Object.keys(guiasSessao).forEach(k => { r[k] = Math.max(Number(r[k]) || 0, Number(guiasSessao[k]) || 0); });
@@ -8059,15 +8821,13 @@ export default function App() {
   const abrirComoPagar = (cfgBai && !isAdmin) ? () => setGuiaAtivo({ id: "pagamento-referencia", modo: "manual" }) : null;
   // Guia automático: só depois de autenticação, perfil lido, setup, PIN desbloqueado e termos aceites; no ecrã do
   // guia; nunca por cima de modais efectivamente activos (avisos prioritários, pagamento, avaliação, notificações…);
-  // no máximo um por entrada; só de funcionalidades disponíveis. NÃO depende de notifPerguntado: se o cartão de
-  // consentimento ainda não foi respondido, o guia aparece primeiro e o cartão cede a vez (nunca em simultâneo),
-  // por isso nenhum dos dois fica bloqueado para sempre.
+  // no máximo um por entrada; só de funcionalidades disponíveis. 
   const podeMostrarGuia = !!userId && !aCarregar && authReady && perfilLido && state.setup && !bloqueado && !definirPin &&
     termosVerif.estado === "ok" && termosVerif.uid === userId &&
     !(trialExpired || mostrarPagarJa || mostrarParabens || mostrarAvaliacao || mostrarPartilhaInstagram || mostrarNotificacoes) &&
     !avisoPrioritario && !guiaAtivo && !guiaAutoMostrado.current;
   const guiaAuto = podeMostrarGuia
-    ? (guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk }).find(x => !x.semAuto && !guiaVisto(guiasVistos(), x) && screen === (x.ecra || "dashboard")) || null)
+    ? (guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk, pinSeguroOk: pinMigradoGuia, eliminacaoOk }).find(x => !x.semAuto && !guiaVisto(guiasVistos(), x) && screen === (x.ecra || "dashboard")) || null)
     : null;
   const guiaAutoId = guiaAuto ? guiaAuto.id : null;
   useEffect(() => {
@@ -8094,7 +8854,6 @@ export default function App() {
     // Não empilhar: cede a vez a todos os outros avisos e ecrãs.
     const algoAtivo =
       mostrarPagarJa || conviteMomento || conquistaModal ||
-      !state.notifPerguntado ||
       (cicloPorConfirmar && !confirmacaoAdiada) ||
       (state.rendimentoVariavel && state.periodoSalarioConfirmado !== state.dataRecebimento) ||
       !!guiaAtivo;
@@ -8116,7 +8875,7 @@ export default function App() {
       }
     }
   }, [state.setup, trialDaysUsed, trialExpired, state.avaliacaoTrialFeita,
-      state.notifPerguntado, guiaAtivo,
+      guiaAtivo,
       mostrarPagarJa, conviteMomento, conquistaModal, cicloPorConfirmar, confirmacaoAdiada,
       state.rendimentoVariavel, state.periodoSalarioConfirmado, state.dataRecebimento, state.ultimoPedidoAvaliacao]);
 
@@ -8153,22 +8912,68 @@ export default function App() {
     );
   }
 
-  // Ecrã de PIN — definir (após setup, se ainda não tem PIN) ou entrar (ao reabrir)
-  // Verificação centralizada e robusta: se fez setup mas não tem PIN, define agora.
-  if ((definirPin || (state.setup && !state.pin)) && !bloqueado) {
+  // Segurança do PIN. Com o estado individual confirmado:
+  //  • migrado (pin_migrado: true) → só o servidor valida, configura, altera e recupera; nunca o PIN antigo;
+  //  • comprovadamente não migrado → funcionamento actual (PIN local), enquanto a migração estiver desactivada.
+  // Com o estado desconhecido (a carregar ou erro) a app não abre: nunca se recorre ao PIN antigo.
+  const precisaEstadoPin = !!userId && !!state.setup && perfilLido && !aCarregar && authReady;
+  const pinPronto = pinSrv.uid === userId && pinSrv.estado === "ok";
+  const pinMigrado = pinPronto && pinSrv.dados.pin_migrado === true;
+  // Tabela de encaminhamento (indicador individual pin_migrado de klaco_pin_estado(); ter um PIN seguro configurado NÃO significa ter migrado):
+  //  não migrado (configurado ou não) → sistema antigo no bloqueio; Definições oferece configurar (sem PIN seguro) ou alterar (com PIN seguro) se o sistema seguro estiver disponível;
+  //  migrado → nunca o PIN antigo; valida só com klaco_pin_validar; validação indisponível → bloqueado com nova consulta; estado desconhecido → bloqueado.
+  const pinSeguroModo = pinMigrado;
+  const pinSeguroIndisp = pinMigrado && pinSrv.dados.pin_seguro_disponivel !== true;
+  if (precisaEstadoPin && (!pinPronto || pinSeguroIndisp)) {
     return (
       <div style={S.app}>
-        <PinScreen modo="definir" onDefinir={handleDefinirPin} />
+        <PinEstadoScreen erro={(pinSrv.estado === "erro" && pinSrv.uid === userId) || pinSeguroIndisp}
+          onTentar={() => { setPinSrv({ estado: "a_carregar", dados: null, uid: userId }); carregarPin(); }} onSair={handleLogout} />
       </div>
     );
   }
-  if (bloqueado) {
-    return (
-      <div style={S.app}>
-        <PinScreen modo="entrar" pinCorreto={state.pin} biometriaAtiva={state.biometriaAtiva}
-          onEntrar={handleEntrarPin} onEsqueci={handleEsqueciPin} onBiometria={handleBiometria} />
-      </div>
-    );
+  if (precisaEstadoPin && pinSeguroModo) {
+    if (!pinSrv.dados.pin_configurado) {
+      return (
+        <div style={S.app}>
+          <PinSeguroScreen key="cfg" finalidade="configurar_pin" uid={userId} onConcluido={async () => { await carregarPin(); setPinSessaoOk(userId); }} onSair={handleLogout} />
+        </div>
+      );
+    }
+    if (pinSessaoOk !== userId) {
+      if (pinFluxo === "recuperar_pin") {
+        return (
+          <div style={S.app}>
+            <PinSeguroScreen key="rec" finalidade="recuperar_pin" uid={userId} onConcluido={async () => { await carregarPin(); setPinSessaoOk(userId); setPinFluxo(null); }} onFechar={() => setPinFluxo(null)} />
+          </div>
+        );
+      }
+      return (
+        <div style={S.app}>
+          <PinScreen modo="entrar" biometriaAtiva={state.biometriaAtiva} validar={validarPinApp}
+            info={{ bloqueado: pinSrv.dados.bloqueado, bloqueadoAte: pinSrv.dados.bloqueado_ate, restantes: pinSrv.dados.tentativas_restantes }}
+            onEntrar={() => setPinSessaoOk(userId)} onEsqueci={() => setPinFluxo("recuperar_pin")} onBiometria={handleBiometria} />
+        </div>
+      );
+    }
+  } else {
+    // Ecrã de PIN — definir (após setup, se ainda não tem PIN) ou entrar (ao reabrir)
+    // Verificação centralizada e robusta: se fez setup mas não tem PIN, define agora.
+    if ((definirPin || (state.setup && !state.pin)) && !bloqueado) {
+      return (
+        <div style={S.app}>
+          <PinScreen modo="definir" onDefinir={handleDefinirPin} />
+        </div>
+      );
+    }
+    if (bloqueado) {
+      return (
+        <div style={S.app}>
+          <PinScreen modo="entrar" pinCorreto={state.pin} biometriaAtiva={state.biometriaAtiva}
+            onEntrar={handleEntrarPin} onEsqueci={handleEsqueciPin} onBiometria={handleBiometria} />
+        </div>
+      );
+    }
   }
 
   // Documentos legais: a app só abre com a versão vigente aceite (estado "ok").
@@ -8384,11 +9189,6 @@ export default function App() {
           {state.setup && !cicloPorConfirmar && state.rendimentoVariavel && state.periodoSalarioConfirmado !== state.dataRecebimento && (
             <ConfirmarSalarioModal salarioAnterior={state.salario} onConfirmar={handleConfirmarSalario} />
           )}
-          {/* Cartão de consentimento de notificações — cede a vez aos avisos prioritários (confirmar pagamento
-              ou salário, convite pós-despesa, conquista) e aparece uma vez, sem depender de nenhum convite */}
-          {state.setup && !state.notifPerguntado && !avisoPrioritario && !guiaAuto && !guiaAtivo && (
-            <NotifConsentModal onGuardar={handleNotifConsent} />
-          )}
           {/* Dica de registo — aparece no 2º/3º dia de uso, uma vez */}
           {state.setup && !state.dicaRegistoMostrada && trialDaysUsed >= 1 && trialDaysUsed <= 3 && (
             <div style={{ padding: "0 16px 12px" }}>
@@ -8408,12 +9208,15 @@ export default function App() {
         </>
       )}
       {screen === "admin"      && isAdmin && <AdminScreen onBack={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "administracao", modo: "manual" })} />}
-      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onToggleNotif={handleToggleNotif} onBack={() => setScreen("dashboard")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={textoPlano + (pagamentoPendenteSrv ? " · pagamento por confirmar" : "")} acesso={infoAcesso} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft}
-                                     pushCtx={userId ? { uid: userId, sessao: () => ({ uid: userIdRef.current, sessao: sessaoId.current }), mesma: mesmaSessao } : null} onPushDisponivel={setWebPushOk} onGuiaPush={() => setGuiaAtivo({ id: "notificacoes-push", modo: "manual" })} />}
+      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onBack={() => setScreen("dashboard")} onAlterarPin={(pinPronto && pinSrv.dados.pin_configurado && pinSrv.dados.pin_seguro_disponivel) ? () => setScreen("alterarPin") : null} onConfigurarPin={(pinPronto && !pinSrv.dados.pin_migrado && !pinSrv.dados.pin_configurado && pinSrv.dados.pin_seguro_disponivel) ? () => setScreen("configurarPin") : null} onEliminarConta={() => setScreen("eliminarConta")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={textoPlano + (pagamentoPendenteSrv ? " · pagamento por confirmar" : "")} acesso={infoAcesso} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft}
+                                     pushCtx={userId ? { uid: userId, sessao: () => ({ uid: userIdRef.current, sessao: sessaoId.current }), mesma: mesmaSessao } : null} onPushDisponivel={setWebPushOk} onGuiaPush={() => setGuiaAtivo({ id: "notificacoes", modo: "manual" })} />}
+      {screen === "configurarPin" && <PinSeguroScreen key="cfg2" finalidade="configurar_pin" uid={userId} onConcluido={async () => { await carregarPin(); setPinSessaoOk(userId); setScreen("settings"); }} onFechar={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "seguranca-pin", modo: "manual" })} />}
+      {screen === "alterarPin" && <PinSeguroScreen key="alt" finalidade="alterar_pin" uid={userId} onConcluido={carregarPin} onFechar={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "seguranca-pin", modo: "manual" })} />}
+      {screen === "eliminarConta" && <EliminarContaScreen key="elim" uid={userId} onVoltar={() => setScreen("settings")} onEliminada={handleContaEliminada} onGuia={() => setGuiaAtivo({ id: "eliminacao-conta", modo: "manual" })} />}
       {screen === "etiquetas"  && <EtiquetasScreen etiquetasCustom={state.etiquetasCustom || {}} onDelete={handleDeleteEtiqueta} onBack={() => setScreen("settings")} />}
       {screen === "editarDados" && <EditarDadosScreen state={state} onSave={handleSettingsSave} onBack={() => setScreen("settings")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} />}
       {screen === "reiniciar"   && <ReiniciarVidaFinanceiraScreen state={state} pendente={reinicioPendente} onVoltar={() => setScreen("settings")} onExecutar={handleReiniciar} onVerificar={handleVerificarReinicio} onConcluir={() => setScreen("dashboard")} />}
-      {screen === "guias"       && <GuiasScreen guias={ordenarGuias(guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk }), condicaoSrv)} visualizados={guiasVistos()} onBack={() => setScreen("settings")}
+      {screen === "guias"       && <GuiasScreen guias={ordenarGuias(guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk, pinSeguroOk: pinMigradoGuia, eliminacaoOk }), condicaoSrv)} visualizados={guiasVistos()} onBack={() => setScreen("settings")}
                                      onVer={(g) => { if (g.ecra && g.ecra !== screen) setScreen(g.ecra); setGuiaAtivo({ id: g.id, modo: "manual", voltarA: "guias" }); }} />}
       {screen === "convite"     && <ConviteScreen convite={convite.uid === userId ? convite : { estado: "a_carregar" }} diasAtivos={diasAtivos} onBack={() => setScreen("dashboard")} onRecarregar={carregarConvite} onObterCodigo={obterCodigoConvite}
                                               onGuia={convitesOk ? () => setGuiaAtivo({ id: "convites", modo: "manual" }) : null} />}
