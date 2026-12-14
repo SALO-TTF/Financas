@@ -5698,7 +5698,7 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
   );
 }
 
-function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = false, diasRestantes = 0, onFechar, onVoltarDefinicoes, subscricaoExpirada = false, onTrocarConta, cfg = null, uid = null, onRecarregarConfig, onConfirmado, onComoPagar, renovacao = false }) {
+function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = false, diasRestantes = 0, onFechar, onVoltarDefinicoes, subscricaoExpirada = false, onTrocarConta, cfg = null, uid = null, onRecarregarConfig, onConfirmado, onComoPagar, renovacao = false, onEliminarConta }) {
   // ── PAGAMENTO VIA GATEWAY (AppyPay / BAI) ──
   // [DEV] Ao tocar num método, iniciar o pagamento no gateway enviando:
   //         merchant_reference = user_id  (liga o pagamento à conta)
@@ -5842,6 +5842,9 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
             <a href={`mailto:${CONTACTOS.suporte}`} style={{ color: "#F59E0B", textDecoration: "none", fontWeight: 600 }}>{CONTACTOS.suporte}</a>
           </p>
 
+          {onEliminarConta && (
+            <button onClick={onEliminarConta} disabled={aTrocarConta} style={{ width: "100%", background: "transparent", border: "none", color: "#EF4444", fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit", marginTop: 8, padding: 8 }}>Eliminar conta</button>
+          )}
           {onTrocarConta && (
             <button
               disabled={aTrocarConta}
@@ -9130,12 +9133,15 @@ export default function App() {
     return (
       <div style={S.app}>
         <style>{estiloBase}</style>
-        <TrialExpiredScreen
+        {screen === "eliminarConta" && userId ? (
+          <EliminarContaScreen key={`elim-exp-${userId}`} uid={userId} onVoltar={() => setScreen("dashboard")} onEliminada={handleContaEliminada} onGuia={() => setGuiaAtivo({ id: "eliminacao-conta", modo: "manual" })} />
+        ) : <TrialExpiredScreen
           planoInicial={state.planoEscolhido}
           subscricaoExpirada={condicaoSrv ? condicaoSrv === "acesso_expirado" : subscricaoExpirada}
           onTrocarConta={handleTrocarConta}
+          onEliminarConta={userId && !isAdmin ? () => setScreen("eliminarConta") : null}
           cfg={cfgAtual} uid={userId} onRecarregarConfig={carregarCfgPag} onConfirmado={handlePagamentoConfirmado} onComoPagar={abrirComoPagar}
-        />
+        />}
         {renderGuia()}
       </div>
     );
