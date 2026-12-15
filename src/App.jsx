@@ -3497,14 +3497,12 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     const ant = prefs.canais[canal];
     return { versao, diarias: !!(diariasAgora || ant.diarias), novidades: !!(novidadesAgora || ant.novidades) };
   };
-  // Interruptor: desligar grava logo (sem novo consentimento). Ligar pede, uma vez e se for preciso, o canal.
+  // Interruptor: desligar grava logo; ligar permite escolher os canais e autorizar este dispositivo.
   const alternar = (qual) => {
     if (bloq.current || !pronto) return;
     const diarias = qual === "diarias" ? !prefs.diarias : prefs.diarias;
     const novidades = qual === "novidades" ? !prefs.novidades : prefs.novidades;
     if (!(qual === "diarias" ? diarias : novidades)) return guardarOpcoes(diarias, novidades, {});
-    const jaAutorizado = NOTIF_CANAIS.some(c => prefs.canais[c][qual] === true && (c !== "email" || prefs.emailVerificado));
-    if (jaAutorizado) return guardarOpcoes(diarias, novidades, {});    // já existe consentimento válido: preserva-se, não se pede outra vez
     setEscolha({ email: false, web_push: false });
     setDialogo({ tipo: "canais", qual, diarias, novidades });
   };
@@ -3517,14 +3515,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     if (escolha.web_push && versaoWp) consentimentos.web_push = consentimentoCanal("web_push", versaoWp, agoraD, agoraN);
     if (consentimentos.web_push) { setDialogo(null); return activar({ diarias, novidades, consentimentos }); }   // pede a permissão do navegador neste toque
     return guardarOpcoes(diarias, novidades, consentimentos);
-  };
-  // «Permitir notificações»: o toque é a autorização explícita para o telemóvel, para o que já está ligado.
-  const permitirTelemovel = () => {
-    if (bloq.current) return;
-    if (!prefsLidas) { setMsg({ tipo: "erro", texto: "Não foi possível ler as tuas preferências de notificações. Tenta de novo." }); return; }
-    if (noLimite) { setMsg({ tipo: "erro", texto: `Atingiste o número máximo de dispositivos (${max}). Contacta o suporte para gerir os dispositivos.` }); return; }
-    if (!versaoWp) { setMsg({ tipo: "erro", texto: "Não foi possível confirmar o consentimento. Tenta de novo." }); return; }
-    activar({ diarias: prefs.diarias, novidades: prefs.novidades, consentimentos: { web_push: { versao: versaoWp, diarias: prefs.diarias || prefs.canais.web_push.diarias, novidades: prefs.novidades || prefs.canais.web_push.novidades } } });
   };
 
   // Desactivar um dispositivo (este ou outro). Só mexe na subscrição local se o servidor confirmar e se a subscrição
@@ -3598,10 +3588,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     return t;
   };
 
-  const algumLigado = !!(prefs && (prefs.diarias || prefs.novidades));
-  const mostrarPermitir = podeActivar && pronto && algumLigado && !local.indef && !esteActivo && permissao !== "denied";
-  const introTel = fase === "ok" && pronto && algumLigado && disponivel && !esteActivo && (suportado || iosPorInstalar);
-  const haBloco = prefsFase !== "ok" || !pronto || fase !== "ok" || introTel || local.indef || !!msg || (disponivel && !suportado && !iosPorInstalar);
+  const haBloco = prefsFase !== "ok" || !pronto || fase !== "ok" || local.indef || !!msg || (disponivel && !suportado && !iosPorInstalar);
   const optCanal = (c, rot, sub, desactivado) => (
     <button key={c} disabled={desactivado} onClick={() => setEscolha(e => ({ ...e, [c]: !e[c] }))} aria-pressed={!!escolha[c]}
       style={{ width: "100%", display: "flex", alignItems: "center", gap: 14, background: escolha[c] ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${escolha[c] ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 14, padding: "14px 16px", cursor: desactivado ? "default" : "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 10, opacity: desactivado ? 0.55 : 1 }}>
@@ -3631,14 +3618,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
       )}
       {fase === "ok" && disponivel && !suportado && !iosPorInstalar && caixa("Este navegador não permite notificações no telemóvel. As notificações dentro da Klaco continuam a funcionar.")}
       {fase === "ok" && local.indef && caixa("Não foi possível verificar as notificações neste navegador.", "#EF4444")}
-      {introTel && caixa("Para receberes no telemóvel, mesmo com a aplicação fechada, tens de o autorizar.")}
-      {introTel && iosPorInstalar && caixa("No iPhone ou iPad, primeiro adiciona a Klaco ao ecrã principal: toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e volta aqui para permitir.")}
-      {introTel && suportado && permissao === "denied" && caixa("Bloqueaste as notificações neste navegador. Para as receberes, permite as notificações da Klaco nas definições do site.")}
-      {mostrarPermitir && (
-        <LinhaConfig icone="phone" titulo="Permitir notificações"
-          sub={ocupado === "activar" ? "A activar…" : noLimite ? `Limite de ${max} dispositivos atingido` : "Toca para receber neste telemóvel"}
-          onClick={permitirTelemovel} ultimo={!msg} />
-      )}
       {msg && caixa(msg.texto, msg.tipo === "ok" ? "#22C55E" : "#EF4444")}
 
       {dialogo && (
@@ -4433,7 +4412,7 @@ const GUIAS = [
   },
   {
     // Só se abre à mão (Definições → Notificações, ou Guias): disponível quando o servidor tem o Web Push disponível.
-    id: "notificacoes", versao: 2, funcionalidade: "notificacoes", ecra: "settings", semAuto: true,
+    id: "notificacoes", versao: 3, funcionalidade: "notificacoes", ecra: "settings", semAuto: true,
     titulo: "Como receber notificações",
     descricao: "Dois interruptores e a tua autorização, canal a canal.",
     passos: [
@@ -4442,7 +4421,7 @@ const GUIAS = [
       { titulo: "Tu decides por onde",
         texto: "Quando ligas um interruptor, perguntamos por onde queres receber: no telemóvel e/ou por e-mail. Só enviamos pelo que autorizares nesse momento. Nada é ligado sozinho." },
       { titulo: "No telemóvel",
-        texto: "Se escolheres o telemóvel, o navegador vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas para autorizar. Se já tinhas um interruptor ligado, toca em «Permitir notificações»." },
+        texto: "Se escolheres o telemóvel, o navegador vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas para autorizar. Se já tinhas um interruptor ligado e pretendes autorizar este telemóvel, desliga-o e volta a ligá-lo." },
       { titulo: "No iPhone",
         texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: abre a Klaco no Safari, toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e autoriza." },
       { titulo: "Se tocaste em «Não permitir»",
