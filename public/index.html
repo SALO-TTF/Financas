@@ -1,1 +1,52 @@
-<!DOCTYPE html><html lang="pt"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover"/><meta name="theme-color" content="#080808"/><title>Klaco</title><link rel="manifest" href="/manifest.json"/><link rel="icon" href="/icon-192.png"/><meta name="apple-mobile-web-app-capable" content="yes"/><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/><meta name="apple-mobile-web-app-title" content="Klaco"/><link rel="apple-touch-icon" href="/icon-192.png"/></head><body style="margin:0;background:#080808;"><div id="root"></div><script>if("serviceWorker" in navigator){window.addEventListener("load",function(){navigator.serviceWorker.register("/service-worker.js").catch(function(e){});});}</script></body></html>
+ <!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover"/>
+  <meta name="theme-color" content="#080808"/>
+
+  <title>Klaco — O teu dinheiro, sob controlo.</title>
+
+  <meta name="description" content="Gere o teu dinheiro, controla os teus gastos e alcança as tuas metas. Experimenta 7 dias grátis!"/>
+
+  <!-- Open Graph: WhatsApp e redes sociais -->
+  <meta property="og:type" content="website"/>
+  <meta property="og:site_name" content="Klaco"/>
+  <meta property="og:locale" content="pt_AO"/>
+  <meta property="og:url" content="https://klaco.app/"/>
+  <meta property="og:title" content="Klaco — O teu dinheiro, sob controlo."/>
+  <meta property="og:description" content="Gere o teu dinheiro, controla os teus gastos e alcança as tuas metas. Experimenta 7 dias grátis!"/>
+  <meta property="og:image" content="https://klaco.app/icon-512.png"/>
+  <meta property="og:image:type" content="image/png"/>
+  <meta property="og:image:width" content="512"/>
+  <meta property="og:image:height" content="512"/>
+  <meta property="og:image:alt" content="Logótipo Klaco"/>
+
+  <!-- Twitter / X -->
+  <meta name="twitter:card" content="summary"/>
+  <meta name="twitter:title" content="Klaco — O teu dinheiro, sob controlo."/>
+  <meta name="twitter:description" content="Gere o teu dinheiro, controla os teus gastos e alcança as tuas metas. Experimenta 7 dias grátis!"/>
+  <meta name="twitter:image" content="https://klaco.app/icon-512.png"/>
+
+  <!-- Configuração da aplicação -->
+  <link rel="manifest" href="/manifest.json"/>
+  <link rel="icon" href="/icon-192.png"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+  <meta name="apple-mobile-web-app-title" content="Klaco"/>
+  <link rel="apple-touch-icon" href="/icon-192.png"/>
+</head>
+
+<body style="margin:0;background:#080808;">
+  <div id="root"></div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", function() {
+        navigator.serviceWorker.register("/service-worker.js")
+          .catch(function(e) {});
+      });
+    }
+  </script>
+</body>
+</html>
