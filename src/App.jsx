@@ -5499,35 +5499,86 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
       aplicar(i);
     } finally { ocupar(false); if (vivo.current) { setAOcupar(false); setAProcurar(false); } }
   };
-  const gerar = async () => {
-    if (emVoo.current || incerto || !verificado.current || !conclusivoRef.current || cfg.pode_criar_referencia !== true) return;   // bloqueio síncrono: só uma operação de cada vez
+ const gerar = async () => {
     const existente = pedidoRef.current;
-    if (existente && !(["expirado", "falhado", "cancelado"].includes(existente.estado))) return;   // há referência activa, paga ou por confirmar
-    ocupar(true); setAOcupar(true); setAviso(null);
+    const estadosTerminais = ["expirado", "falhado", "cancelado"];
+
+    const outroPlanoExistente =
+      !!existente &&
+      estadoAberto(existente.estado) &&
+      (existente.plano === "anual" || existente.plano === "mensal") &&
+      existente.plano !== plano;
+
+    if (
+      emVoo.current ||
+      incerto ||
+      !verificado.current ||
+      !conclusivoRef.current ||
+      (cfg.pode_criar_referencia !== true && !outroPlanoExistente)
+    ) return;
+
+    if (
+      existente &&
+      !estadosTerminais.includes(existente.estado) &&
+      !outroPlanoExistente
+    ) return;
+
+    ocupar(true);
+    setAOcupar(true);
+    setAviso(null);
     marcarConclusivo(false);
+
     try {
       const r = await pagCriarReferencia(plano);
       if (!valido(r)) return;
+
       let i = interpretarPedido(r);
+
       if (i.tipo === "incerto" || i.tipo === "indisponivel" || i.tipo === "erro") {
-        // Timeout, falha de rede, HTTP 503/409 ou erro sem pedido: a referência pode ter sido criada. Consulta o pedido existente
-        // ANTES de qualquer nova tentativa (sem duplicados). Se um pedido válido veio na própria resposta, usa-o.
+        // Timeout, falha de rede ou erro: consultar antes de qualquer nova tentativa.
         const rc = await pagConsultar({ modo: "actual" });
         if (!valido(rc)) return;
+
         const ic = interpretarPedido(rc);
-        if (ic.tipo === "referencia" || ic.tipo === "pago" || ic.tipo === "aguardar") i = ic;
-        else if (ic.tipo === "sem_pedido" || ic.tipo === "encerrado") {
-          // O servidor confirma que não existe pedido aberto: só então se volta a oferecer «Gerar».
+
+        if (ic.tipo === "referencia" || ic.tipo === "pago" || ic.tipo === "aguardar") {
+          i = ic;
+        } else if (ic.tipo === "sem_pedido" || ic.tipo === "encerrado") {
           marcarConclusivo(true);
-          setAviso({ tipo: "info", texto: i.tipo === "indisponivel" ? (i.mensagem || "O pagamento por referência está temporariamente indisponível. Não foi criada nenhuma referência; tenta daqui a pouco.") : "Não foi criada nenhuma referência. Podes tentar de novo." });
+          setAviso({
+            tipo: "info",
+            texto: i.tipo === "indisponivel"
+              ? (i.mensagem || "O pagamento por referência está temporariamente indisponível. Não foi criada nenhuma referência; tenta daqui a pouco.")
+              : "Não foi criada nenhuma referência. Podes tentar de novo."
+          });
+          return;
+        } else {
+          setIncerto(true);
+          setAviso({
+            tipo: "erro",
+            texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo."
+          });
           return;
         }
-        else { setIncerto(true); setAviso({ tipo: "erro", texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo." }); return; }
       }
-      if (!["referencia", "pago", "aguardar"].includes(i.tipo)) { setIncerto(true); setAviso({ tipo: "erro", texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo." }); return; }
-      marcarConclusivo(true); setIncerto(false);
+
+      if (!["referencia", "pago", "aguardar"].includes(i.tipo)) {
+        setIncerto(true);
+        setAviso({
+          tipo: "erro",
+          texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo."
+        });
+        return;
+      }
+
+      marcarConclusivo(true);
+      setIncerto(false);
       aplicar(i);
-    } finally { ocupar(false); if (vivo.current) setAOcupar(false); }
+
+    } finally {
+      ocupar(false);
+      if (vivo.current) setAOcupar(false);
+    }
   };
   const consultarRef = useRef(null); consultarRef.current = consultar;
   const procurarAoAbrir = useRef(aProcurar);
@@ -5599,11 +5650,19 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
           </span>
         </div>
         {caixaAviso}
-        {outroPlano && (
-          <div style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5, background: "#F59E0B1F", color: "#F59E0B" }}>
-            Já tens uma referência pendente do plano {planoMostrado === "anual" ? "Anual" : "Mensal"}. Para mudares de plano, espera que expire.
-          </div>
-        )}
+       {outroPlano && (
+  <div style={{
+    padding: "12px 14px",
+    borderRadius: 10,
+    marginBottom: 12,
+    fontSize: "0.84em",
+    lineHeight: 1.5,
+    background: "#F59E0B1F",
+    color: "#F59E0B"
+  }}>
+    Já tens uma referência pendente do plano {planoMostrado === "anual" ? "Anual" : "Mensal"}. Vamos verificar primeiro o estado dessa referência antes de mudar para o plano {plano === "anual" ? "Anual" : "Mensal"}. Se o pagamento estiver activo ou em processamento, a mudança não será efectuada.
+  </div>
+)}
         {aProcurar && !pedido && <div style={{ color: "#A09880", fontSize: "0.9em", marginBottom: 16 }}>A verificar se já tens uma referência…</div>}
 
         {!pedido && !aProcurar && (
@@ -5644,12 +5703,34 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
                 Esta referência já não é válida. Não a uses. Gera uma nova para continuares.
               </div>
             )}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {(emEspera || incerto) && <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A consultar…" : "Consultar estado"}</button>}
-              {podeNova && !incerto && cfg.pode_criar_referencia === true && (
-                <button onClick={gerar} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A gerar…" : "Gerar nova referência"}</button>
-              )}
-            </div>
+<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+  {(emEspera || incerto) && (
+    <button
+      onClick={() => consultar(true)}
+      disabled={aOcupar}
+      style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}
+    >
+      {aOcupar ? "A consultar…" : "Consultar estado"}
+    </button>
+  )}
+
+  {(podeNova || outroPlano) &&
+    !incerto &&
+    !emEspera &&
+    (cfg.pode_criar_referencia === true || outroPlano) && (
+      <button
+        onClick={gerar}
+        disabled={aOcupar}
+        style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}
+      >
+        {aOcupar
+          ? "A verificar…"
+          : outroPlano
+            ? `Verificar e mudar para ${plano === "anual" ? "Anual" : "Mensal"}`
+            : "Gerar nova referência"}
+      </button>
+    )}
+</div>
           </>
         )}
       </div>
