@@ -2454,17 +2454,23 @@ function AuthScreen({ onAuth }) {
         // Email: OTP por email (código). O Supabase cria/associa o utilizador.
         const { error } = await supabase.auth.signInWithOtp({
           email: val,
-          options: { shouldCreateUser: true, ...(origem ? { data: { origem } } : {}) },
+          options: {
+            shouldCreateUser: novaConta,
+            ...(novaConta && origem ? { data: { origem } } : {}),
+          },
         });
         if (error) { setErro(traduzErro(error.message)); return; }
         setIdentGuardado(val); setEhEmail(true); setOtpEnviado(true);
       } else {
         // Telefone: OTP por SMS/WhatsApp (conforme configurado no Supabase).
         const phone = normalizarTelefone(val);
-        const { error } = await supabase.auth.signInWithOtp({
-          phone,
-          options: { shouldCreateUser: true, ...(origem ? { data: { origem } } : {}) },
-        });
+           const { error } = await supabase.auth.signInWithOtp({
+              phone,
+              options: {
+                shouldCreateUser: novaConta,
+                ...(novaConta && origem ? { data: { origem } } : {}),
+              },
+            });
         if (error) { setErro(traduzErro(error.message)); return; }
         setIdentGuardado(phone); setEhEmail(false); setOtpEnviado(true);
       }
