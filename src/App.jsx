@@ -4625,42 +4625,207 @@ const FAQ_CONVITES = [
   "Os meses acumulam sem limite, não se trocam por dinheiro nem se passam para outra conta.",
   "São usados um de cada vez, quando o teu acesso válido terminar e não houver pagamento pendente.",
 ];
-function GuiasScreen({ guias, visualizados, onVer, onBack, mostrarFaqConvites = false }) {
+
+function GuiasScreen({
+  guias,
+  visualizados,
+  onVer,
+  onBack,
+  mostrarFaqConvites = false
+}) {
   const [faqAberta, setFaqAberta] = useState(false);
+  const [guiasAbertos, setGuiasAbertos] = useState({});
+
   return (
     <div style={S.screen}>
       <div style={S.topBar}>
-        <button onClick={onBack} style={S.backBtn}>← Voltar</button>
-        <div style={S.screenTitle}>Perguntas frequentes</div>
+        <button onClick={onBack} style={S.backBtn}>
+          ← Voltar
+        </button>
+
+        <div style={S.screenTitle}>
+          Perguntas frequentes
+        </div>
+
         <div style={{ width: 60 }} />
       </div>
+
       <div style={{ padding: "0 16px" }}>
         <VideoExplicativo />
+
         {mostrarFaqConvites && (
-          <div style={{ background: "#101010", border: "1px solid #1C1C1C", borderRadius: 16, padding: "14px 16px", marginBottom: 12 }}>
-            <button onClick={() => setFaqAberta(v => !v)} aria-expanded={faqAberta} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, background: "transparent", border: "none", padding: 0, cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
-              <span style={{ fontSize: "0.98em", fontWeight: 800, color: "#F2EBDD" }}>Como funcionam os convites?</span>
-              <span aria-hidden="true" style={{ color: "#F59E0B", fontWeight: 800 }}>{faqAberta ? "−" : "+"}</span>
+          <div
+            style={{
+              background: "#101010",
+              border: "1px solid #1C1C1C",
+              borderRadius: 16,
+              padding: "14px 16px",
+              marginBottom: 12
+            }}
+          >
+            <button
+              onClick={() => setFaqAberta(v => !v)}
+              aria-expanded={faqAberta}
+              style={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                background: "transparent",
+                border: "none",
+                padding: 0,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textAlign: "left"
+              }}
+            >
+              <span
+                style={{
+                  fontSize: "0.98em",
+                  fontWeight: 800,
+                  color: "#F2EBDD"
+                }}
+              >
+                Como funcionam os convites?
+              </span>
+
+              <span
+                aria-hidden="true"
+                style={{
+                  color: "#F59E0B",
+                  fontWeight: 800,
+                  fontSize: "1.3em"
+                }}
+              >
+                {faqAberta ? "⌄" : "›"}
+              </span>
             </button>
+
             {faqAberta && (
-              <ul style={{ margin: "10px 0 0 18px", fontSize: "0.84em", color: "#BDB3A0", lineHeight: 1.6 }}>
-                {FAQ_CONVITES.map((t, i) => <li key={i}>{t}</li>)}
+              <ul
+                style={{
+                  margin: "10px 0 0 18px",
+                  fontSize: "0.84em",
+                  color: "#BDB3A0",
+                  lineHeight: 1.6
+                }}
+              >
+                {FAQ_CONVITES.map((t, i) => (
+                  <li key={i}>{t}</li>
+                ))}
               </ul>
             )}
           </div>
         )}
+
         {guias.map(g => {
           const visto = guiaVisto(visualizados, g);
+          const aberto = !!guiasAbertos[g.id];
+
           return (
-            <div key={g.id} style={{ background: "#101010", border: "1px solid #1C1C1C", borderRadius: 16, padding: "14px 16px", marginBottom: 12 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
-                <div style={{ fontSize: "0.98em", fontWeight: 800, color: "#F2EBDD" }}>{g.titulo}</div>
-                <span style={{ fontSize: "0.68em", fontWeight: 800, letterSpacing: "0.06em", padding: "3px 9px", borderRadius: 20, background: visto ? "#22C55E20" : "#F59E0B", color: visto ? "#22C55E" : "#1A1203", flexShrink: 0 }}>{visto ? "VISTO" : "NOVO"}</span>
-              </div>
-              <div style={{ fontSize: "0.84em", color: "#BDB3A0", lineHeight: 1.45, marginBottom: 12 }}>{g.descricao}</div>
-              <button onClick={() => onVer(g)} style={{ background: "transparent", border: "1px solid #F59E0B80", borderRadius: 12, padding: "10px 16px", color: "#F59E0B", fontWeight: 700, fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit" }}>
-                {visto ? "Ver de novo" : "Ver guia"}
+            <div
+              key={g.id}
+              style={{
+                background: "#101010",
+                border: "1px solid #1C1C1C",
+                borderRadius: 16,
+                padding: "14px 16px",
+                marginBottom: 12
+              }}
+            >
+              <button
+                onClick={() =>
+                  setGuiasAbertos(prev => ({
+                    ...prev,
+                    [g.id]: !prev[g.id]
+                  }))
+                }
+                aria-expanded={aberto}
+                style={{
+                  width: "100%",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  background: "transparent",
+                  border: "none",
+                  padding: 0,
+                  cursor: "pointer",
+                  fontFamily: "inherit",
+                  textAlign: "left"
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: "0.98em",
+                    fontWeight: 800,
+                    color: "#F2EBDD",
+                    flex: 1
+                  }}
+                >
+                  {g.titulo}
+                </span>
+
+                <span
+                  style={{
+                    fontSize: "0.68em",
+                    fontWeight: 800,
+                    letterSpacing: "0.06em",
+                    padding: "3px 9px",
+                    borderRadius: 20,
+                    background: visto ? "#22C55E20" : "#F59E0B",
+                    color: visto ? "#22C55E" : "#1A1203",
+                    flexShrink: 0
+                  }}
+                >
+                  {visto ? "VISTO" : "NOVO"}
+                </span>
+
+                <span
+                  aria-hidden="true"
+                  style={{
+                    color: "#F59E0B",
+                    fontWeight: 800,
+                    fontSize: "1.3em",
+                    flexShrink: 0
+                  }}
+                >
+                  {aberto ? "⌄" : "›"}
+                </span>
               </button>
+
+              {aberto && (
+                <div style={{ paddingTop: 12 }}>
+                  <div
+                    style={{
+                      fontSize: "0.84em",
+                      color: "#BDB3A0",
+                      lineHeight: 1.45,
+                      marginBottom: 12
+                    }}
+                  >
+                    {g.descricao}
+                  </div>
+
+                  <button
+                    onClick={() => onVer(g)}
+                    style={{
+                      background: "transparent",
+                      border: "1px solid #F59E0B80",
+                      borderRadius: 12,
+                      padding: "10px 16px",
+                      color: "#F59E0B",
+                      fontWeight: 700,
+                      fontSize: "0.88em",
+                      cursor: "pointer",
+                      fontFamily: "inherit"
+                    }}
+                  >
+                    {visto ? "Ver de novo" : "Ver guia"}
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}
@@ -4668,6 +4833,7 @@ function GuiasScreen({ guias, visualizados, onVer, onBack, mostrarFaqConvites = 
     </div>
   );
 }
+
 
 // ── ADD EXPENSE (with smart suggestions + custom library) ─────────────────────
 function AddExpenseScreen({ onSave, onBack, despesasAnteriores, saldoRestante, etiquetasCustom = {} }) {
@@ -5531,7 +5697,7 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
         return;
       }
       marcarConclusivo(true); setIncerto(false);
-      if (i.tipo === "sem_pedido") { if (!pedidoRef.current) setAviso({ tipo: "info", texto: "Não tens nenhuma referência por pagar." }); return; }
+            if (i.tipo === "sem_pedido") {         if (!pedidoRef.current && cfg.pode_criar_referencia === true) {           ocupar(false);           await gerar({ consultaConclusiva: true });           return;         }          if (!pedidoRef.current) {           setAviso({             tipo: "info",             texto: "Não tens nenhuma referência por pagar.",           });         }          return;       }
       aplicar(i);
     } finally { ocupar(false); if (vivo.current) { setAOcupar(false); setAProcurar(false); } }
   };
@@ -5550,7 +5716,7 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
       cfg.pagamentos_bai_paga_disponiveis === true &&
       cfg.pagamentos_temporariamente_indisponiveis !== true
     );
-    if (emVoo.current || incerto || !verificado.current || !conclusivoRef.current || !podeCriar) {
+    const consultaConclusiva = !!(opc && opc.consultaConclusiva === true);      if (       emVoo.current ||       (incerto && !consultaConclusiva) ||       !verificado.current ||       !conclusivoRef.current ||       !podeCriar     ) {
       if (trocaPlanoSolicitada && !podeCriar && vivo.current) {
         setMudancaErro(true);
         setAviso({ tipo: "erro", texto: cfg.mensagem || "Neste momento não é possível actualizar o teu plano. Tenta novamente mais tarde." });
@@ -5861,7 +6027,7 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
           )}
 
           <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 22 }}>
-            <button onClick={() => setPlano("anual")}
+            <button   onClick={() => {     setPlano("anual");     setEtapa("metodo");   }}   disabled={!metodoPossivel || !precoAnual}
               style={{ position: "relative", textAlign: "left", background: plano === "anual" ? "#F59E0B12" : "#0A0A0A", border: `2px solid ${plano === "anual" ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 16, padding: "16px 18px", cursor: "pointer", fontFamily: "inherit" }}>
               <div style={{ position: "absolute", top: -10, right: 16, background: dentroDoTeste ? "#22C55E" : "#F59E0B", color: "#000", fontSize: "0.68em", fontWeight: 800, padding: "3px 10px", borderRadius: 20 }}>{dentroDoTeste && descontoAnualPct > 0 ? `POUPA ${descontoAnualPct}%` : "MAIS ESCOLHIDO"}</div>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
@@ -5879,7 +6045,7 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
               </div>
             </button>
 
-            <button onClick={() => setPlano("mensal")}
+            <button   onClick={() => {     setPlano("mensal");     setEtapa("metodo");   }}   disabled={!metodoPossivel || !precoSrv("mensal")}
               style={{ textAlign: "left", background: plano === "mensal" ? "#F59E0B12" : "#0A0A0A", border: `2px solid ${plano === "mensal" ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 16, padding: "16px 18px", cursor: "pointer", fontFamily: "inherit" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                 <div style={{ width: 22, height: 22, borderRadius: "50%", border: `2px solid ${plano === "mensal" ? "#F59E0B" : "#444"}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
@@ -5907,9 +6073,7 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
               {cd.mensagem || "Os pagamentos estão temporariamente indisponíveis. Os teus dados estão guardados; volta a tentar daqui a pouco."}
             </div>
           ) : null}
-          <button onClick={() => setEtapa("metodo")} disabled={!metodoPossivel || !prAtual} style={{ ...S.btn, opacity: (!metodoPossivel || !prAtual) ? 0.5 : 1 }}>
-            Continuar
-          </button>
+         
           {onComoPagar && (
             <button onClick={onComoPagar} style={{ width: "100%", background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.88em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", marginTop: 10, padding: 8 }}>Como pagar?</button>
           )}
