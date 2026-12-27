@@ -860,6 +860,7 @@ async function autenticacaoRecente(minutos = 10) {
 const mascarar = (s) => { if (!s) return ""; const [a, b] = String(s).split("@"); return b ? `${a.slice(0, 2)}***@${b}` : `***${String(s).slice(-3)}`; };
 
 // Convites (programa novo, gerado e controlado pelo servidor)
+const mensagemConvite = (link) => `Descobri a KLACO: diz-me todos os dias quanto posso gastar, sem culpa. Cria a tua conta pelo meu link: ${link}`;
 const REGEX_CODIGO_CONVITE = /^[A-Z0-9]{12}$/;
 const conviteObterCodigo = async () => {
   const r = await chamarRpc("convite_obter_codigo");
@@ -871,8 +872,10 @@ const conviteObterCodigo = async () => {
 const conviteSaldo = async () => {
   const r = await chamarRpc("convite_consultar_saldo");
   const d = r.ok ? objetoOuNulo(r.dados) : null;
-  if (d && d.sucesso !== false && d.ok !== false) return { ok: true, saldo: d, uid: r.uid };
-  return { ok: false, rede: r.rede, uid: r.uid };
+  if (!d || d.sucesso === false || d.ok === false) return { ok: false, rede: r.rede, uid: r.uid };
+  // O servidor pode responder sucesso técnico com o programa ainda fechado.
+  if (d.resultado === "programa_indisponivel") return { ok: false, indisponivel: true, saldo: d, uid: r.uid };
+  return { ok: true, saldo: d, uid: r.uid };
 };
 const conviteRegistar = (codigo) => chamarRpc("convite_registar", { p_codigo: codigo });
 // Classifica a resposta de convite_registar. Só o servidor decide; aqui apenas se distingue o que fazer com o código pendente:
@@ -881,8 +884,9 @@ const conviteRegistar = (codigo) => chamarRpc("convite_registar", { p_codigo: co
 //  indisponivel (programa/serviço temporariamente fora) | comunicacao (sem resposta) | interno (erro do servidor)
 //                                               → recuperável: o código fica guardado e tenta-se de novo (com limite).
 // Os códigos de resposta do servidor não estão documentados: reconhece-se «anterior» e «indisponível» por palavras no código/mensagem;
-// um {ok:false} sem esses sinais é tratado como recusa definitiva (o servidor respondeu e disse não).
+// qualquer resposta não reconhecida fica recuperável; não se apaga o código pendente sem uma recusa explícita e conhecida.
 const RE_ANTERIOR = /ja_(regist|associ|exist)|j[aá] (regist|associ|exist)|anterior|already/i;
+const RE_RECUSA_DEFINITIVA = /codigo_invalido|conta_nao_elegivel|prazo_convite_terminado|conta_com_pagamentos|auto_convite_nao_permitido/i;
 const RE_TEMPORARIO = /indispon|temporari|temporár|desactiv|desativ|inactiv|inativ|manuten|mais tarde|tenta de novo|not_enabled|unavailable/i;
 function classificarConviteRegisto(r) {
   if (!r || r.semSessao) return "comunicacao";
@@ -892,7 +896,7 @@ function classificarConviteRegisto(r) {
     if (/^(XX|53|57|58)/.test(cod) || /^PGRST(0|5)/.test(cod) || /internal|interno|timeout|statement/i.test(msg)) return "interno";
     if (/^(42883|42P01|PGRST20[0-9])$/.test(cod) || /does not exist|n[aã]o existe|could not find/i.test(msg)) return "indisponivel"; // RPC/tabela ainda não instalada
     if (RE_TEMPORARIO.test(msg)) return "indisponivel";
-    return "recusada";
+    return "interno";
   }
   const d = objetoOuNulo(r.dados);
   if (!d) return "interno";
@@ -900,9 +904,10 @@ function classificarConviteRegisto(r) {
   if (d.ok === true || d.sucesso === true) return (d.ja_registado === true || d.ja_associado === true || RE_ANTERIOR.test(texto)) ? "anterior" : "confirmada";
   if (d.ok === false || d.sucesso === false) {
     if (RE_ANTERIOR.test(texto)) return "anterior";
+    if (RE_RECUSA_DEFINITIVA.test(texto)) return "recusada";
     if (RE_TEMPORARIO.test(texto)) return "indisponivel";
     if (/^(XX|53|57|58)/.test(String(d.codigo || "")) || /interno|internal/i.test(texto)) return "interno";
-    return "recusada";
+    return "interno";
   }
   return "interno"; // forma inesperada: não se assume nem sucesso nem recusa
 }
@@ -2493,16 +2498,19 @@ function AuthScreen({ onAuth }) {
     } finally { setALigar(false); }
   };
 
-  const campoEmail = (
+  const campoId = (comDica) => (
     <div style={S.field}>
       <label style={S.label}>EMAIL OU TELEFONE</label>
       <input type="text" inputMode="text" autoCapitalize="none" value={email}
         onChange={e => setEmail(e.target.value)} placeholder="" style={S.input} />
-      <div style={{ fontSize: "0.72em", color: "#8A8070", marginTop: 6 }}>
-        Podes usar o teu email ou o teu número de telefone.
-      </div>
+      {comDica && (
+        <div style={{ fontSize: "0.72em", color: "#8A8070", marginTop: 6 }}>
+          Podes usar o teu email ou o teu número de telefone.
+        </div>
+      )}
     </div>
   );
+  const campoEmail = campoId(true);
   const msgErro = erro && (
     <div style={{ fontSize: "0.82em", color: "#EF4444", marginBottom: 12 }}>{erro}</div>
   );
@@ -2551,8 +2559,7 @@ function AuthScreen({ onAuth }) {
         {modo === "criar" && !otpEnviado && (
           <>
             <h2 style={S.setupTitle}>Cria a tua conta</h2>
-            <p style={{ ...S.setupSub, marginBottom: 20 }}>É rápido. Só precisas do teu email ou telefone — a seguir crias um código de 4 dígitos.</p>
-            {campoEmail}
+            {campoId(false)}
             <VistoTermos marcado={aceitouTermos} onMudar={(v) => { setAceitouTermos(v); setErro(""); }} onAbrir={setDocLegal} bloqueado={!termosLidos} />
             {msgErro}
             <button onClick={() => submeter(true)} disabled={aLigar || !aceitouTermos}
@@ -3205,7 +3212,10 @@ function infoTipoNotif(tipo) {
   return { icone: "bell", cor: "#F59E0B", rotulo: legivel };
 }
 
-function NotificacoesModal({ itens, onFechar, onMarcarLidas }) {
+// Lembrete mensal de convites: título e mensagem oficiais e, ao tocar, abre directamente o WhatsApp com o link do utilizador.
+const NOTIF_CONVITE = { titulo: "Convida amigos e ganha 1 mês grátis", mensagem: "Convida os teus amigos e se alguém pagar a KLACO usando o teu link, ganhas 1 mês grátis." };
+const ehLembreteConvite = (n) => !!n && String(n.tipo || "").toLowerCase() === "convite" && /convid/i.test(String(n.titulo || n.title || ""));
+function NotificacoesModal({ itens, onFechar, onMarcarLidas, onConvidar }) {
   const naoLidas = itens.filter(n => n.lida !== true);
   const fmt = (n) => {
     const ms = dataNotif(n);
@@ -3233,15 +3243,15 @@ function NotificacoesModal({ itens, onFechar, onMarcarLidas }) {
             const { icone, cor, rotulo } = infoTipoNotif(n.tipo);
             const lida = n.lida === true;
             return (
-              <button key={n.id} onClick={() => { if (!lida) onMarcarLidas([n.id]); }}
-                style={{ width: "100%", textAlign: "left", display: "flex", gap: 12, background: lida ? "transparent" : "#141000", border: `1px solid ${lida ? "#161616" : "#2A2000"}`, borderRadius: 14, padding: "12px 14px", marginBottom: 8, cursor: lida ? "default" : "pointer", fontFamily: "inherit" }}>
+              <button key={n.id} onClick={() => { if (!lida) onMarcarLidas([n.id]); if (ehLembreteConvite(n) && onConvidar) onConvidar(); }}
+                style={{ width: "100%", textAlign: "left", display: "flex", gap: 12, background: lida ? "transparent" : "#141000", border: `1px solid ${lida ? "#161616" : "#2A2000"}`, borderRadius: 14, padding: "12px 14px", marginBottom: 8, cursor: (lida && !ehLembreteConvite(n)) ? "default" : "pointer", fontFamily: "inherit" }}>
                 <Icone nome={icone} size={24} color={cor} />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span style={{ color: "#E8E0D0", fontWeight: lida ? 600 : 800, fontSize: "0.9em" }}>{n.titulo || n.title || rotulo}</span>
+                    <span style={{ color: "#E8E0D0", fontWeight: lida ? 600 : 800, fontSize: "0.9em" }}>{ehLembreteConvite(n) ? NOTIF_CONVITE.titulo : (n.titulo || n.title || rotulo)}</span>
                     {!lida && <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#F59E0B", flexShrink: 0 }} />}
                   </div>
-                  {(n.mensagem || n.message) && <div style={{ color: "#A09880", fontSize: "0.82em", lineHeight: 1.5, marginTop: 3 }}>{n.mensagem || n.message}</div>}
+                  {(ehLembreteConvite(n) || n.mensagem || n.message) && <div style={{ color: "#A09880", fontSize: "0.82em", lineHeight: 1.5, marginTop: 3 }}>{ehLembreteConvite(n) ? NOTIF_CONVITE.mensagem : (n.mensagem || n.message)}</div>}
                   <div style={{ color: "#9F9582", fontSize: "0.72em", marginTop: 6 }}>{rotulo}{fmt(n) ? ` · ${fmt(n)}` : ""}</div>
                 </div>
               </button>
@@ -3298,7 +3308,7 @@ function GrupoConfig({ titulo, children }) {
 // ── NOTIFICAÇÕES PUSH (secção das Definições) ────────────────────────────────
 // ctx: { uid, sessao() → { uid, sessao }, mesma(uid, sessao) → bool }: cada operação guarda o utilizador e a sessão com
 // que começou e só actua se continuarem a ser os mesmos (respostas atrasadas nunca afectam outra conta).
-// ── Notificações: dois interruptores (Notificações diárias; Novidades e promoções) ────────────────────────────
+// ── Notificações: uma só opção «Activar notificações» (telemóvel + e-mail) ────────────────────────────
 // A fonte é o servidor: klaco_notificacoes_consultar_preferencias() e klaco_notificacoes_guardar_opcoes(). Nada se grava em
 // perfis.dados. O consentimento por canal (e-mail, telemóvel) é sempre explícito e contextual: pede-se ao ligar um interruptor,
 // nunca se concede sozinho, e quando não há novo consentimento envia-se p_consentimentos: {}.
@@ -3313,9 +3323,10 @@ function notifInfoCanal(lista, nome) {
   if (!c) return { existe: false, disponivel: false, versao: null, valido: false, diarias: false, novidades: false };
   const versao = (typeof c.consentimento_versao_activa === "string" || typeof c.consentimento_versao_activa === "number") && String(c.consentimento_versao_activa) !== "" ? String(c.consentimento_versao_activa) : null;
   const valido = c.consentimento_valido === true;
-  return { existe: true, disponivel: c.disponivel === true, versao, valido,
-    diarias: valido && NOTIF_CATEGORIAS_DIARIAS.some(k => c[k] === true),
-    novidades: valido && c.novidades === true };
+  const activo = c.activo === true;
+  return { existe: true, disponivel: c.disponivel === true, activo, versao, valido,
+    diarias: activo && valido && NOTIF_CATEGORIAS_DIARIAS.some(k => c[k] === true),
+    novidades: activo && valido && c.novidades === true };
 }
 function notifNormalizar(d) {
   if (!d || typeof d !== "object" || typeof d.notificacoes_diarias !== "boolean" || typeof d.novidades_promocoes !== "boolean" || !Array.isArray(d.preferencias)) return null; // resposta incompleta ≠ «sem preferências»
@@ -3329,7 +3340,6 @@ async function notifGuardar(uid, diarias, novidades, consentimentos) {
   if (r.ok && r.dados && r.dados.codigo === "opcoes_guardadas") return { ok: true };
   return { ok: false, rede: !!r.rede };
 }
-const NOTIF_PROPOSITOS = { diarias: { rot: "Notificações diárias", sub: "Lembretes, alertas e actualizações da tua conta.", icone: "bell" }, novidades: { rot: "Novidades e promoções", sub: "Novidades, ofertas e campanhas do Klaco.", icone: "megaphone" } };
 function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const [fase, setFase] = useState("a_carregar");      // telemóvel: a_carregar | ok | erro
   const [estado, setEstado] = useState(null);          // resposta de klaco_web_push_consultar_estado
@@ -3340,7 +3350,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const [ocupado, setOcupado] = useState(null);
   const [msg, setMsg] = useState(null);
   const [dialogo, setDialogo] = useState(null);         // { tipo: "dispositivo" | "global" | "este" | "canais", ... }
-  const [escolha, setEscolha] = useState({ email: false, web_push: false });
   // Ciclo de vida compatível com React.StrictMode: o efeito repõe true na montagem e põe false na limpeza.
   const vivo = useRef(true);
   const geracao = useRef(0);       // só a última leitura (desta montagem e sessão) altera o estado
@@ -3392,9 +3401,10 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   const pode = (op, fn) => async (...a) => {
     if (bloq.current) return;
     bloq.current = true; setMsg(null); setOcupado(op);
-    try { await fn(...a); } finally { bloq.current = false; if (vivo.current) setOcupado(null); }
+    try { return await fn(...a); } finally { bloq.current = false; if (vivo.current) setOcupado(null); }
   };
-  const aviso = (m) => { if (vivo.current) setMsg(m); };
+  const ultimaMsg = useRef(null);
+  const aviso = (m) => { ultimaMsg.current = m; if (vivo.current) setMsg(m); };
 
   // Activar neste dispositivo. A permissão do navegador pede-se aqui, dentro de um toque do utilizador. As opções e o consentimento
   // gravam-se numa só chamada (klaco_notificacoes_guardar_opcoes) com a versão activa lida das preferências.
@@ -3475,6 +3485,7 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
       if (resultado.erro) return aviso({ tipo: "erro", texto: resultado.erro });
       aviso({ tipo: "ok", texto: "Notificações activadas neste telemóvel." });
       if (vivo.current) await carregar();
+      return true;
     } catch (e) {
       if (valida()) aviso({ tipo: "erro", texto: "Não foi possível activar as notificações. Tenta de novo." });
     }
@@ -3497,24 +3508,52 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     const ant = prefs.canais[canal];
     return { versao, diarias: !!(diariasAgora || ant.diarias), novidades: !!(novidadesAgora || ant.novidades) };
   };
-  // Interruptor: desligar grava logo; ligar permite escolher os canais e autorizar este dispositivo.
-  const alternar = (qual) => {
-    if (bloq.current || !pronto) return;
-    const diarias = qual === "diarias" ? !prefs.diarias : prefs.diarias;
-    const novidades = qual === "novidades" ? !prefs.novidades : prefs.novidades;
-    if (!(qual === "diarias" ? diarias : novidades)) return guardarOpcoes(diarias, novidades, {});
-    setEscolha({ email: false, web_push: false });
-    setDialogo({ tipo: "canais", qual, diarias, novidades });
+  const iosPorInstalar = wpEIos() && !wpInstalada();
+  const podeActivar = fase === "ok" && disponivel && suportado && !!chave && !iosPorInstalar;
+  // Activação unificada: uma só acção activa os dois canais (telemóvel e e-mail). Cada canal só conta como activo quando o servidor o confirma
+  // (opcoes_guardadas + registo do dispositivo); se um falhar, diz-se qual e o outro mantém-se. A permissão do navegador pede-se neste toque.
+  const tudo = useRef(false);
+  const [aActivar, setAActivar] = useState(false);
+  const emailPossivel = !!(prefs && prefs.emailVerificado && versaoEmail && prefs.canais.email.disponivel);
+  const wpPossivel = !!(podeActivar && prefs && prefs.canais.web_push.disponivel && versaoWp && !noLimite && permissao !== "denied");
+  const motivoWp = !disponivel ? "não está disponível neste momento" : !suportado ? "este navegador não permite" : iosPorInstalar ? "no iPhone, adiciona primeiro a Klaco ao ecrã principal" : permissao === "denied" ? "está bloqueado nas definições do navegador" : noLimite ? "atingiste o número máximo de dispositivos" : "não está disponível neste momento";
+  const motivoEmail = prefs && !prefs.emailVerificado ? "o teu e-mail ainda não está verificado" : "não está disponível neste momento";
+  const emailActivo = !!(prefs && prefs.canais.email.diarias);
+  const wpActivo = !!(prefs && prefs.canais.web_push.diarias && activos.length > 0);
+  const ligado = !!(prefs && prefs.diarias && (emailActivo || wpActivo));
+  const faltaCanal = ligado && ((!wpActivo && wpPossivel) || (!emailActivo && emailPossivel));
+  const activarTudo = async () => {
+    if (tudo.current || bloq.current || !prefsLidas) return;
+    tudo.current = true; setAActivar(true); setMsg(null);
+    const { uid, sessao } = ctx.sessao();
+    try {
+      if (!uid) return;
+      if (!emailPossivel && !wpPossivel) return aviso({ tipo: "erro", texto: `Não foi possível activar as notificações. Telemóvel: ${motivoWp}. E-mail: ${motivoEmail}.` });
+      const diarias = true, novidades = prefs.novidades;
+      const cons = {};
+      if (emailPossivel) cons.email = consentimentoCanal("email", versaoEmail, true, false);
+      if (wpPossivel) cons.web_push = consentimentoCanal("web_push", versaoWp, true, false);
+      let wpFeito = false, emailFeito = false, wpTexto = null;
+      if (wpPossivel) {
+        wpFeito = (await activar({ diarias, novidades, consentimentos: cons })) === true;
+        if (wpFeito) emailFeito = !!cons.email;
+        else wpTexto = ultimaMsg.current && ultimaMsg.current.texto ? ultimaMsg.current.texto : "não foi possível activar.";
+      }
+      if (!vivo.current || !ctx.mesma(uid, sessao)) return;
+      if (!wpFeito && emailPossivel) { const r = await notifGuardar(uid, diarias, novidades, { email: cons.email }); emailFeito = r.ok; }
+      if (!vivo.current || !ctx.mesma(uid, sessao)) return;
+      if (wpFeito && emailFeito) aviso({ tipo: "ok", texto: "Notificações activadas no telemóvel e por e-mail." });
+      else if (wpFeito) aviso({ tipo: "erro", texto: `Activadas no telemóvel. E-mail: ${motivoEmail}.` });
+      else if (emailFeito) aviso({ tipo: "erro", texto: `Activadas por e-mail. Telemóvel: ${wpTexto || motivoWp + "."}` });
+      else aviso({ tipo: "erro", texto: "Não foi possível activar as notificações. Tenta de novo." });
+      await carregar();
+    } finally { tudo.current = false; if (vivo.current) setAActivar(false); }
   };
-  const confirmarCanais = () => {
-    if (bloq.current || !dialogo || dialogo.tipo !== "canais") return;
-    const { qual, diarias, novidades } = dialogo;
-    const agoraD = qual === "diarias", agoraN = qual === "novidades";
-    const consentimentos = {};
-    if (escolha.email && prefs.emailVerificado && versaoEmail) consentimentos.email = consentimentoCanal("email", versaoEmail, agoraD, agoraN);
-    if (escolha.web_push && versaoWp) consentimentos.web_push = consentimentoCanal("web_push", versaoWp, agoraD, agoraN);
-    if (consentimentos.web_push) { setDialogo(null); return activar({ diarias, novidades, consentimentos }); }   // pede a permissão do navegador neste toque
-    return guardarOpcoes(diarias, novidades, consentimentos);
+  // Um só interruptor: ligar activa os dois canais; desligar grava logo (as notificações dentro da Klaco continuam).
+  const alternarTudo = () => {
+    if (bloq.current || tudo.current || !pronto) return;
+    if (ligado) return guardarOpcoes(false, false, {});
+    return activarTudo();
   };
 
   // Desactivar um dispositivo (este ou outro). Só mexe na subscrição local se o servidor confirmar e se a subscrição
@@ -3573,8 +3612,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
     if (vivo.current) await carregar();
   });
 
-  const iosPorInstalar = wpEIos() && !wpInstalada();
-  const podeActivar = fase === "ok" && disponivel && suportado && !!chave && !iosPorInstalar;
   const caixa = (txt, cor = "#BDB3A0") => <div style={{ padding: "12px 14px", fontSize: "0.82em", lineHeight: 1.5, color: cor, borderBottom: "1px solid #1A1A1A" }}>{txt}</div>;
   const rotuloDisp = (d) => {
     const nome = [d.nome, d.rotulo, d.dispositivo, d.etiqueta].find(x => typeof x === "string" && x.trim());
@@ -3589,13 +3626,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   };
 
   const haBloco = prefsFase !== "ok" || !pronto || fase !== "ok" || local.indef || !!msg || (disponivel && !suportado && !iosPorInstalar);
-  const optCanal = (c, rot, sub, desactivado) => (
-    <button key={c} disabled={desactivado} onClick={() => setEscolha(e => ({ ...e, [c]: !e[c] }))} aria-pressed={!!escolha[c]}
-      style={{ width: "100%", display: "flex", alignItems: "center", gap: 14, background: escolha[c] ? "#F59E0B10" : "#0A0A0A", border: `1px solid ${escolha[c] ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 14, padding: "14px 16px", cursor: desactivado ? "default" : "pointer", fontFamily: "inherit", textAlign: "left", marginBottom: 10, opacity: desactivado ? 0.55 : 1 }}>
-      <div style={{ width: 24, height: 24, borderRadius: 7, border: `2px solid ${escolha[c] ? "#F59E0B" : "#3A3A3A"}`, background: escolha[c] ? "#F59E0B" : "transparent", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{escolha[c] && <Icone nome="check" size={12} color="#000" sw={3.2} />}</div>
-      <div style={{ flex: 1 }}><div style={{ fontSize: "0.95em", fontWeight: 700, color: "#E8E0D0" }}>{rot}</div><div style={{ fontSize: "0.8em", color: "#8A8070", marginTop: 2 }}>{sub}</div></div>
-    </button>
-  );
   return (
     <GrupoConfig titulo="NOTIFICAÇÕES">
       {prefsFase === "a_carregar" && caixa("A verificar as tuas notificações…")}
@@ -3605,10 +3635,14 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
           <LinhaConfig icone="refresh" titulo="Tentar de novo" onClick={recarregar} ultimo={!haBloco} />
         </>
       )}
-      {prefsLidas && Object.entries(NOTIF_PROPOSITOS).map(([k, t], i, arr) => (
-        <LinhaConfig key={k} icone={t.icone} tipo="toggle" titulo={t.rot} sub={t.sub} ativo={k === "diarias" ? prefs.diarias : prefs.novidades}
-          onToggle={() => alternar(k)} ultimo={i === arr.length - 1 && !haBloco} />
-      ))}
+      {prefsLidas && (
+        <LinhaConfig icone="bell" tipo="toggle" titulo="Activar notificações"
+          sub={aActivar ? "A activar…" : ligado ? (emailActivo && wpActivo ? "Telemóvel e e-mail." : emailActivo ? "Só por e-mail." : "Só no telemóvel.") : "Avisos no telemóvel e por e-mail."}
+          ativo={ligado} onToggle={alternarTudo} ultimo={!haBloco && !faltaCanal} />
+      )}
+      {prefsLidas && faltaCanal && !aActivar && (
+        <LinhaConfig icone="refresh" titulo="Concluir activação" sub={!wpActivo ? "Falta activar no telemóvel." : "Falta activar por e-mail."} onClick={activarTudo} ultimo={!haBloco} />
+      )}
       {fase === "a_carregar" && prefsFase !== "a_carregar" && caixa("A verificar as notificações no telemóvel…")}
       {fase === "erro" && (
         <>
@@ -3623,20 +3657,6 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
       {dialogo && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "flex-end", justifyContent: "center", zIndex: 200, animation: "slideUp 0.25s ease" }}>
           <div style={{ width: "100%", maxWidth: 480, maxHeight: "90vh", overflowY: "auto", background: "#0D0D0D", border: "1px solid #1A1A1A", borderRadius: "24px 24px 0 0", padding: "28px 24px 40px" }}>
-            {dialogo.tipo === "canais" && prefs && (() => {
-              const t = NOTIF_PROPOSITOS[dialogo.qual];
-              const emailOk = prefs.emailVerificado && !!versaoEmail && prefs.canais.email.disponivel;
-              const wpOk = podeActivar && !!versaoWp && !noLimite && permissao !== "denied";
-              const wpMotivo = !disponivel ? "Indisponível neste momento." : !suportado ? "Este navegador não permite." : iosPorInstalar ? "No iPhone, adiciona primeiro a Klaco ao ecrã principal." : permissao === "denied" ? "Bloqueado nas definições do navegador." : noLimite ? "Limite de dispositivos atingido." : "Indisponível neste momento.";
-              return (<>
-                <div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 6 }}>{t.rot}</div>
-                <p style={{ color: "#A09880", fontSize: "0.88em", lineHeight: 1.6, marginBottom: 16 }}>Onde autorizas o envio? Só enviamos pelos canais que escolheres agora. Podes mudar quando quiseres.</p>
-                {optCanal("web_push", "No telemóvel", wpOk ? "Avisos do navegador (Web Push)" : wpMotivo, !wpOk)}
-                {optCanal("email", "Por e-mail", emailOk ? "Para o e-mail da tua conta" : (prefs.emailVerificado ? "Indisponível neste momento." : "O teu e-mail ainda não está verificado."), !emailOk)}
-                {dialogo.qual === "diarias" && <p style={{ color: "#8A8070", fontSize: "0.78em", lineHeight: 1.5, margin: "0 0 14px" }}>O lembrete diário de gastos é enviado só para o telemóvel.</p>}
-                <button onClick={confirmarCanais} disabled={!!ocupado} style={{ ...S.btn, opacity: ocupado ? 0.6 : 1, marginBottom: 10 }}>{escolha.email || escolha.web_push ? "Autorizar e guardar" : "Guardar sem autorizar canais"}</button>
-              </>);
-            })()}
             {dialogo.tipo === "este" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar neste dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações neste telemóvel. As tuas escolhas ficam guardadas.</p><button onClick={() => desactivar(null)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
             {dialogo.tipo === "dispositivo" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar este dispositivo?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>{rotuloDisp(dialogo.dispositivo)} deixa de receber notificações. Os outros dispositivos não mudam.</p><button onClick={() => desactivar(dialogo.dispositivo)} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar</button></>)}
             {dialogo.tipo === "global" && (<><div style={{ fontSize: "1.05em", fontWeight: 800, color: "#E8E0D0", marginBottom: 10 }}>Desactivar em todos os dispositivos?</div><p style={{ color: "#A09880", fontSize: "0.9em", lineHeight: 1.6, marginBottom: 22 }}>Deixas de receber notificações no telemóvel em todos os dispositivos. As tuas escolhas ficam guardadas e as notificações dentro da Klaco continuam a funcionar.</p><button onClick={() => desactivarTodos()} style={{ width: "100%", background: "#EF4444", border: "none", borderRadius: 14, padding: "15px", color: "#fff", fontWeight: 800, fontSize: "0.95em", cursor: "pointer", fontFamily: "inherit", marginBottom: 10 }}>Desactivar tudo</button></>)}
@@ -3648,11 +3668,10 @@ function NotificacoesPushSecao({ ctx, onDisponivel, onGuia }) {
   );
 }
 
-function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinicioOk = false, onReiniciar, onGuias, onBack, onAlterarPin, onConfigurarPin, onEliminarConta, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste, pushCtx, onPushDisponivel, onGuiaPush }) {
+function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinicioOk = false, onReiniciar, onGuias, onConvidarAmigos, onBack, onAlterarPin, onConfigurarPin, onEliminarConta, onEditarDados, onVerDespesas, onVerEntradas, onOpenConvite, onVerEtiquetas, onOpenPlano, planoSub, onOpenAvaliacao, isAdmin, onOpenAdmin, onLogout, diasTeste, pushCtx, onPushDisponivel, onGuiaPush }) {
   const [mostrarSuporte, setMostrarSuporte] = useState(false);
   const [confirmarLogout, setConfirmarLogout] = useState(false);
   const [docLegal, setDocLegal] = useState(null);
-
   // Condição oficial do servidor (App); sem ela, o estado do perfil só para apresentar.
   const confirmado = !!(acesso && acesso.confirmado);
   const recompensa = confirmado && acesso.condicao === "acesso_recompensa";
@@ -3717,7 +3736,7 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
           </GrupoConfig>
         )}
 
-        {/* Notificações: dois interruptores lidos e gravados no servidor (nada em perfis.dados). */}
+        {/* Notificações: uma só opção lida e gravados no servidor (nada em perfis.dados). */}
         {pushCtx ? <NotificacoesPushSecao ctx={pushCtx} onDisponivel={onPushDisponivel} onGuia={onGuiaPush} /> : null}
 
         <GrupoConfig titulo="O TEU DINHEIRO">
@@ -3728,8 +3747,8 @@ function SettingsScreen({ docsLegais = DOCS_LEGAIS, acesso = null, state, reinic
         </GrupoConfig>
 
         <GrupoConfig titulo="COMUNIDADE E AJUDA">
-          <LinhaConfig icone="users" titulo="Convidar amigos" sub="Convida amigos para a Klaco" onClick={onOpenConvite} />
-          <LinhaConfig icone="bulb" titulo="Guias e novidades" sub="Volta a ver como a Klaco funciona" onClick={onGuias} />
+          <LinhaConfig icone="users" titulo="Convidar amigos" sub="Convida amigos para a KLACO" onClick={onConvidarAmigos || onOpenConvite} />
+          <LinhaConfig icone="bulb" titulo="Perguntas frequentes" onClick={onGuias} />
           <LinhaConfig icone="star" titulo="Deixar a tua opinião" sub="Avalia a Klaco e diz-nos o que achas" onClick={onOpenAvaliacao} />
           <LinhaConfig icone="chat" titulo="Suporte e dúvidas" sub="Pagamentos, sugestões e problemas técnicos" onClick={() => setMostrarSuporte(true)} ultimo />
         </GrupoConfig>
@@ -4377,63 +4396,43 @@ const GUIAS = [
   {
     // Só aparece quando o servidor indica o pagamento por referência (modo bai_paga). Abre sozinho no ecrã de
     // pagamento (semAuto: nunca no painel) e fica sempre acessível em «Como pagar?» e nas Definições.
-    id: "pagamento-referencia", versao: 3, funcionalidade: "pagamento-referencia", ecra: null, requer: "pagamentos", semAuto: true,
+    id: "pagamento-referencia", versao: 5, funcionalidade: "pagamento-referencia", ecra: null, requer: "pagamentos", semAuto: true,
     titulo: "Como pagar por referência",
     descricao: "Do plano à confirmação, passo a passo.",
     passos: [
       { titulo: "1. Escolhe o plano", texto: "Escolhe entre o plano Mensal e o Anual. Os valores mostrados vêm sempre do servidor da Klaco." },
-      { titulo: "2. Gera ou recupera a referência", texto: "Toca em «Gerar referência» uma só vez. Se já tiveres uma por pagar, a Klaco mostra essa mesma referência em vez de criar outra. Nunca geramos uma nova enquanto houver uma referência activa ou um resultado por confirmar." },
+      { titulo: "2. Gera ou recupera a referência", texto: "Toca em «Gerar referência» uma só vez. Se já tiveres uma referência por pagar do mesmo plano, a Klaco mostra-a. Se escolheres o outro plano, a Klaco substitui automaticamente a referência anterior e apresenta a nova depois da confirmação do servidor." },
       { titulo: "3. Copia a entidade e a referência", texto: "Vês o plano, o valor a pagar, o beneficiário, a entidade e a referência. Usa os botões «Copiar» (a referência é um texto e os zeros do início contam). Só se pode copiar uma referência válida: paga, expirada, cancelada, falhada ou com validade por confirmar não se copia." },
       { titulo: "4. Faz o pagamento", texto: "Paga o valor exacto num canal que aceite pagamentos por referência, com a entidade e a referência que copiaste. A validade da referência aparece em letra pequena." },
       { titulo: "5. Aguarda a confirmação automática", texto: "Não precisas de enviar comprovativo. A Klaco verifica sozinha enquanto estás neste ecrã. Quando o pagamento for confirmado, aparece «Pagamento confirmado» com a nova validade e abres o Dashboard." },
-      { titulo: "6. Se saíres do ecrã", texto: "Volta a abrir o pagamento: a referência por pagar aparece de novo, mesmo depois de actualizares ou reabrires a aplicação. Se mudares de plano com uma referência pendente, a Klaco mantém a referência existente." },
+      { titulo: "6. Se saíres do ecrã", texto: "Volta a abrir o pagamento: a referência por pagar aparece de novo, mesmo depois de actualizares ou reabrires a aplicação. Se escolheres outro plano, a Klaco trata da substituição automaticamente. Depois da mudança, utiliza apenas a nova referência." },
       { titulo: "Se falhar a ligação", texto: "Uma falha de ligação não quer dizer que não tens pagamento. Nesse caso mostramos «Consultar estado» e não geramos outra referência até o servidor confirmar." },
       { titulo: "7. Se a referência expirar", texto: "Passada a validade, a Klaco confirma primeiro com o servidor. Só depois de a referência ficar encerrada podes gerar uma nova. Não pagues uma referência expirada." },
       { titulo: "8. Precisas de ajuda?", texto: "Em Definições encontras os contactos do suporte da Klaco." },
     ],
   },
   {
-    // Só aparece quando o programa de convites está disponível no servidor.
-    id: "convites", versao: 1, funcionalidade: "convites", ecra: "convite", requer: "convites",
-    titulo: "Convida e ganha meses",
-    descricao: "Como funcionam os convites e as recompensas.",
-    passos: [
-      { titulo: "1. Obtém o teu código", texto: "O teu código oficial é gerado pela Klaco e tem 12 caracteres. Não se pode escolher nem alterar." },
-      { titulo: "2. Partilha o link", texto: "Copia o link ou partilha pelo WhatsApp. O link leva o teu código para o registo do teu amigo." },
-      { titulo: "3. O teu amigo regista-se", texto: "Só conta quem cria uma conta nova depois do início do programa. Contas que já existiam, e o teu próprio código, não contam." },
-      { titulo: "4. Faz o primeiro pagamento válido", texto: "A recompensa nasce quando esse amigo faz o primeiro pagamento válido por referência." },
-      { titulo: "5. A recompensa entra em validação", texto: "O mês fica «em validação». Ainda não podes usá-lo: a Klaco confirma primeiro que o pagamento se mantém válido." },
-      { titulo: "6. Fica disponível", texto: "Terminada a validação, o mês passa a «disponível»." },
-      { titulo: "7. Os meses acumulam", texto: "Não há limite de meses acumulados. Não se trocam por dinheiro nem se passam a outra conta." },
-      { titulo: "8. Usa-se no fim do acesso", texto: "Cada mês é usado, um de cada vez, quando o teu acesso válido terminar e não houver pagamento pendente. É a Klaco que o aplica." },
-      { titulo: "Quando os meses acabarem", texto: "Se o teu acesso por recompensa terminar, renovas a subscrição quando quiseres em Definições → Meu plano. O acesso por recompensa não é uma subscrição paga." },
-      { titulo: "Renovações", texto: "As renovações do mesmo amigo não geram novos meses: cada convidado dá uma só recompensa." },
-    ],
-  },
-  {
     // Só se abre à mão (Definições → Notificações, ou Guias): disponível quando o servidor tem o Web Push disponível.
-    id: "notificacoes", versao: 3, funcionalidade: "notificacoes", ecra: "settings", semAuto: true,
+    id: "notificacoes", versao: 4, funcionalidade: "notificacoes", ecra: "settings", semAuto: true,
     titulo: "Como receber notificações",
-    descricao: "Dois interruptores e a tua autorização, canal a canal.",
+    descricao: "Uma só opção: Activar notificações.",
     passos: [
-      { titulo: "Dois interruptores",
-        texto: "Em Definições, na secção Notificações, tens «Notificações diárias» (lembretes, alertas e actualizações da tua conta) e «Novidades e promoções» (novidades, ofertas e campanhas do Klaco). Não há mais interruptores." },
-      { titulo: "Tu decides por onde",
-        texto: "Quando ligas um interruptor, perguntamos por onde queres receber: no telemóvel e/ou por e-mail. Só enviamos pelo que autorizares nesse momento. Nada é ligado sozinho." },
+      { titulo: "Um só toque",
+        texto: "Em Definições, na secção Notificações, toca em «Activar notificações». Activamos os avisos no telemóvel e por e-mail de uma vez." },
       { titulo: "No telemóvel",
-        texto: "Se escolheres o telemóvel, o navegador vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas para autorizar. Se já tinhas um interruptor ligado e pretendes autorizar este telemóvel, desliga-o e volta a ligá-lo." },
+        texto: "O navegador vai perguntar se a Klaco pode enviar avisos: toca em «Permitir». Só pedimos isto quando tocas para activar." },
       { titulo: "No iPhone",
-        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: abre a Klaco no Safari, toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e autoriza." },
+        texto: "No iPhone e no iPad, primeiro adiciona a Klaco ao ecrã principal: abre a Klaco no Safari, toca em Partilhar e depois em «Adicionar ao ecrã principal». Abre a Klaco por esse ícone e activa." },
       { titulo: "Se tocaste em «Não permitir»",
         texto: "O telemóvel deixa de perguntar. Para voltares a receber, abre as definições do site no navegador e permite as notificações da Klaco. Depois volta a Definições." },
       { titulo: "Por e-mail",
         texto: "O e-mail só fica disponível quando o teu endereço está verificado." },
-      { titulo: "O que chega por onde",
-        texto: "O lembrete diário de gastos chega só ao telemóvel. Alertas financeiros, objectivos, subscrição, pagamentos e convites chegam por e-mail e/ou telemóvel, conforme autorizaste. Novidades e promoções têm uma autorização própria." },
+      { titulo: "Se um canal não ficar activo",
+        texto: "Se o telemóvel ou o e-mail não puderem ser activados, a Klaco diz-te qual e porquê. O outro canal fica activo." },
       { titulo: "Comunicações essenciais",
-        texto: "Os avisos essenciais sobre a tua conta e a tua segurança não dependem destes dois interruptores." },
+        texto: "Os avisos essenciais sobre a tua conta e a tua segurança não dependem desta opção." },
       { titulo: "Privacidade e como parar",
-        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros. Para parar os avisos opcionais dessa categoria em todos os dispositivos, desliga o respectivo interruptor. As notificações dentro da Klaco (o sino) continuam a funcionar." },
+        texto: "Os avisos no telemóvel não mostram valores nem dados financeiros. Para parar, desliga «Activar notificações». As notificações dentro da Klaco (o sino) continuam a funcionar." },
     ],
   },
   {
@@ -4599,20 +4598,57 @@ function GuiaPlayer({ guia, onFechar }) {
   );
 }
 
-// Lista dos guias: permite voltar a ver qualquer guia disponível (Definições → Comunidade e ajuda → Guias e novidades).
-function GuiasScreen({ guias, visualizados, onVer, onBack }) {
+// Lista dos guias: permite voltar a ver qualquer guia disponível (Definições → Comunidade e ajuda → Perguntas frequentes).
+// Vídeo explicativo «Como usar a KLACO»: o espaço fica pronto e só aparece quando houver um endereço oficial.
+// Para activar: colocar aqui o endereço (https) do vídeo, ou do seu «embed» (YouTube/Vimeo), ou de um ficheiro .mp4. Vazio = não se mostra nada.
+const VIDEO_EXPLICATIVO_URL = "";
+function VideoExplicativo() {
+  const url = VIDEO_EXPLICATIVO_URL;
+  if (!/^https:\/\//.test(url)) return null;
+  const ehFicheiro = /\.(mp4|webm)(\?|$)/i.test(url);
+  return (
+    <div style={{ background: "#101010", border: "1px solid #1C1C1C", borderRadius: 16, padding: "14px 16px", marginBottom: 12 }}>
+      <div style={{ fontSize: "0.98em", fontWeight: 800, color: "#F2EBDD", marginBottom: 10 }}>Como usar a KLACO</div>
+      <div style={{ position: "relative", width: "100%", paddingTop: "56.25%", borderRadius: 12, overflow: "hidden", background: "#000" }}>
+        {ehFicheiro
+          ? <video src={url} controls playsInline preload="metadata" style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }} />
+          : <iframe src={url} title="Como usar a KLACO" allow="fullscreen; picture-in-picture" allowFullScreen loading="lazy" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", border: 0 }} />}
+      </div>
+    </div>
+  );
+}
+// FAQ de convites (conteúdo oficial; ocupa o lugar do antigo guia «Convida e ganha meses» e da secção «Como ganhas meses»).
+const FAQ_CONVITES = [
+  "Cada amigo novo que se regista pelo teu link e faz o primeiro pagamento válido dá-te 1 mês.",
+  "O mês fica primeiro em validação: só depois fica disponível.",
+  "As renovações do mesmo amigo não dão novos meses.",
+  "Os meses acumulam sem limite, não se trocam por dinheiro nem se passam para outra conta.",
+  "São usados um de cada vez, quando o teu acesso válido terminar e não houver pagamento pendente.",
+];
+function GuiasScreen({ guias, visualizados, onVer, onBack, mostrarFaqConvites = false }) {
+  const [faqAberta, setFaqAberta] = useState(false);
   return (
     <div style={S.screen}>
       <div style={S.topBar}>
         <button onClick={onBack} style={S.backBtn}>← Voltar</button>
-        <div style={S.screenTitle}>Guias e novidades</div>
+        <div style={S.screenTitle}>Perguntas frequentes</div>
         <div style={{ width: 60 }} />
       </div>
       <div style={{ padding: "0 16px" }}>
-        <div style={{ fontSize: "0.88em", color: "#BDB3A0", lineHeight: 1.55, marginBottom: 16 }}>
-          Aqui podes voltar a ver os guias da Klaco, quando quiseres.
-        </div>
-        {guias.length === 0 && <div style={{ fontSize: "0.88em", color: "#9F9582" }}>Ainda não há guias disponíveis.</div>}
+        <VideoExplicativo />
+        {mostrarFaqConvites && (
+          <div style={{ background: "#101010", border: "1px solid #1C1C1C", borderRadius: 16, padding: "14px 16px", marginBottom: 12 }}>
+            <button onClick={() => setFaqAberta(v => !v)} aria-expanded={faqAberta} style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, background: "transparent", border: "none", padding: 0, cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
+              <span style={{ fontSize: "0.98em", fontWeight: 800, color: "#F2EBDD" }}>Como funcionam os convites?</span>
+              <span aria-hidden="true" style={{ color: "#F59E0B", fontWeight: 800 }}>{faqAberta ? "−" : "+"}</span>
+            </button>
+            {faqAberta && (
+              <ul style={{ margin: "10px 0 0 18px", fontSize: "0.84em", color: "#BDB3A0", lineHeight: 1.6 }}>
+                {FAQ_CONVITES.map((t, i) => <li key={i}>{t}</li>)}
+              </ul>
+            )}
+          </div>
+        )}
         {guias.map(g => {
           const visto = guiaVisto(visualizados, g);
           return (
@@ -5428,7 +5464,7 @@ function AnelContagem({ diasRestantes, total = TRIAL_DAYS }) {
 
 // ── PAGAMENTO POR REFERÊNCIA (BAI Paga) ───────────────────────────────────────────────────────────
 // O servidor gera a referência, fixa o valor e confirma o pagamento. Aqui só se pede, mostra e consulta.
-// Um pedido por vez: nunca se gera outra referência enquanto há resposta incerta ou um pedido por encerrar.
+// Um pedido por vez: a substituição de uma referência pendente é solicitada ao backend através do endpoint de criação.
 const ESTADO_PAGAMENTO = {
   a_criar: { txt: "A criar a referência", cor: "#F59E0B" }, pendente: { txt: "A aguardar pagamento", cor: "#F59E0B" },
   pago: { txt: "Pago", cor: "#22C55E" }, expirado: { txt: "Referência expirada", cor: "#EF4444" },
@@ -5499,30 +5535,31 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
       aplicar(i);
     } finally { ocupar(false); if (vivo.current) { setAOcupar(false); setAProcurar(false); } }
   };
- const gerar = async () => {
+  const [mudancaErro, setMudancaErro] = useState(false);
+  const gerar = async (opc) => {
     const existente = pedidoRef.current;
     const estadosTerminais = ["expirado", "falhado", "cancelado"];
+    const trocaPlanoPendente = !!existente && estadoAberto(existente.estado) && existente.plano !== plano;
+    const trocaPlanoSolicitada = !!(opc && opc.trocaPlano === true && trocaPlanoPendente);
+    // A configuração pode bloquear uma nova referência enquanto existe uma pendente.
+    // Para mudar de plano, só contornamos esse bloqueio se o BAI Paga continuar disponível;
+    // a substituição/cancelamento da referência anterior é feita pelo próprio backend.
+    const podeCriar = cfg.pode_criar_referencia === true || (
+      trocaPlanoSolicitada &&
+      cfg.modo === "bai_paga" &&
+      cfg.pagamentos_bai_paga_disponiveis === true &&
+      cfg.pagamentos_temporariamente_indisponiveis !== true
+    );
+    if (emVoo.current || incerto || !verificado.current || !conclusivoRef.current || !podeCriar) {
+      if (trocaPlanoSolicitada && !podeCriar && vivo.current) {
+        setMudancaErro(true);
+        setAviso({ tipo: "erro", texto: cfg.mensagem || "Neste momento não é possível actualizar o teu plano. Tenta novamente mais tarde." });
+      }
+      return;
+    }
+    if (existente && !estadosTerminais.includes(existente.estado) && !trocaPlanoSolicitada) return;
 
-    const outroPlanoExistente =
-      !!existente &&
-      estadoAberto(existente.estado) &&
-      (existente.plano === "anual" || existente.plano === "mensal") &&
-      existente.plano !== plano;
-
-    if (
-      emVoo.current ||
-      incerto ||
-      !verificado.current ||
-      !conclusivoRef.current ||
-      (cfg.pode_criar_referencia !== true && !outroPlanoExistente)
-    ) return;
-
-    if (
-      existente &&
-      !estadosTerminais.includes(existente.estado) &&
-      !outroPlanoExistente
-    ) return;
-
+    if (trocaPlanoSolicitada) setMudancaErro(false);
     ocupar(true);
     setAOcupar(true);
     setAviso(null);
@@ -5531,20 +5568,18 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
     try {
       const r = await pagCriarReferencia(plano);
       if (!valido(r)) return;
-
       let i = interpretarPedido(r);
 
       if (i.tipo === "incerto" || i.tipo === "indisponivel" || i.tipo === "erro") {
-        // Timeout, falha de rede ou erro: consultar antes de qualquer nova tentativa.
+        // Se a resposta da criação for incerta, consultar antes de qualquer nova tentativa.
         const rc = await pagConsultar({ modo: "actual" });
         if (!valido(rc)) return;
-
         const ic = interpretarPedido(rc);
-
         if (ic.tipo === "referencia" || ic.tipo === "pago" || ic.tipo === "aguardar") {
           i = ic;
         } else if (ic.tipo === "sem_pedido" || ic.tipo === "encerrado") {
           marcarConclusivo(true);
+          if (trocaPlanoSolicitada) setMudancaErro(true);
           setAviso({
             tipo: "info",
             texto: i.tipo === "indisponivel"
@@ -5554,27 +5589,42 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
           return;
         } else {
           setIncerto(true);
-          setAviso({
-            tipo: "erro",
-            texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo."
-          });
+          if (trocaPlanoSolicitada) setMudancaErro(true);
+          setAviso({ tipo: "erro", texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo." });
           return;
         }
       }
 
+      // «A aguardar» ainda não confirma que a nova referência substituiu a anterior.
+      if (trocaPlanoSolicitada && i.tipo === "aguardar") {
+        if (i.pedido) { setPedido(i.pedido); pedidoRef.current = i.pedido; }
+        setIncerto(true);
+        setMudancaErro(true);
+        setAviso({ tipo: "info", texto: "Estamos a actualizar o teu plano. Consulta o estado dentro de instantes." });
+        return;
+      }
+
+      // Nunca mostramos a mudança como concluída se o servidor ainda devolver o plano antigo.
+      if (trocaPlanoSolicitada && i.tipo === "referencia" && (!i.pedido || i.pedido.plano !== plano)) {
+        if (i.pedido) { setPedido(i.pedido); pedidoRef.current = i.pedido; }
+        marcarConclusivo(true);
+        setIncerto(false);
+        setMudancaErro(true);
+        setAviso({ tipo: "erro", texto: "A referência anterior continua activa. Não foi possível mudar o plano. Podes tentar novamente." });
+        return;
+      }
+
       if (!["referencia", "pago", "aguardar"].includes(i.tipo)) {
         setIncerto(true);
-        setAviso({
-          tipo: "erro",
-          texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo."
-        });
+        if (trocaPlanoSolicitada) setMudancaErro(true);
+        setAviso({ tipo: "erro", texto: "Não conseguimos confirmar se a referência foi criada. Consulta o estado antes de tentares de novo." });
         return;
       }
 
       marcarConclusivo(true);
       setIncerto(false);
+      if (trocaPlanoSolicitada) setMudancaErro(false);
       aplicar(i);
-
     } finally {
       ocupar(false);
       if (vivo.current) setAOcupar(false);
@@ -5620,9 +5670,18 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
   const copiarAgora = referenciaValida && conclusivo && !ocupadoSt;   // só se copia uma referência válida (nunca paga, expirada, cancelada, falhada, inconclusiva ou sem data de validade)
   const referenciaInvalida = !!pedido && ["expirado", "falhado", "cancelado"].includes(pedido.estado);
   const podeNova = !pedido || ["expirado", "falhado", "cancelado"].includes(pedido.estado);
-  // O plano e o valor mostrados são os do pedido existente (se o cliente mudou de plano com uma referência pendente, não se troca).
+  // O pedido existente é mostrado até o backend confirmar a substituição pelo plano escolhido.
   const planoMostrado = pedido && (pedido.plano === "anual" || pedido.plano === "mensal") ? pedido.plano : plano;
   const outroPlano = !!pedido && estadoAberto(pedido.estado) && planoMostrado !== plano;
+  const mudancaTentada = useRef(null);
+  const chaveMudanca = outroPlano ? `${pedido.pagamento_id}|${plano}` : null;
+  useEffect(() => {
+    if (!chaveMudanca) { mudancaTentada.current = null; return; }
+    if (aOcupar || aProcurar || incerto || mudancaTentada.current === chaveMudanca) return;
+    mudancaTentada.current = chaveMudanca;
+    gerar({ trocaPlano: true });
+  }, [chaveMudanca, aOcupar, aProcurar, incerto]);
+  const actualizando = outroPlano && !mudancaErro && !incerto;
   const caixaAviso = aviso && (
     <div role="status" style={{ padding: "12px 14px", borderRadius: 10, marginBottom: 12, fontSize: "0.84em", lineHeight: 1.5,
       background: aviso.tipo === "erro" ? "#EF444422" : aviso.tipo === "ok" ? "#22C55E22" : "#F59E0B1F", color: aviso.tipo === "erro" ? "#EF4444" : aviso.tipo === "ok" ? "#22C55E" : "#F59E0B" }}>{aviso.texto}</div>
@@ -5643,39 +5702,27 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
         <button onClick={onVoltar} style={{ background: "transparent", border: "none", color: "#8A8070", fontSize: "0.88em", cursor: "pointer", fontFamily: "inherit", marginBottom: 16, padding: 0 }}>‹ Mudar de plano</button>
         <div style={{ ...S.logo, marginBottom: 4, fontSize: "1.1em" }}>Pagamento por referência</div>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, paddingBottom: 12, borderBottom: "1px solid #1A1A1A" }}>
-          <span style={{ color: "#A09880", fontSize: "0.88em" }}>Plano {planoMostrado === "anual" ? "Anual" : "Mensal"}</span>
+          <span style={{ color: "#A09880", fontSize: "0.88em" }}>Plano {(actualizando ? plano : planoMostrado) === "anual" ? "Anual" : "Mensal"}</span>
           <span style={{ textAlign: "right" }}>
             <span style={{ display: "block", color: "#8A8070", fontSize: "0.68em", fontWeight: 600 }}>Valor a pagar</span>
-            <span style={{ color: "#F59E0B", fontSize: "1.1em", fontWeight: 800 }}>{pedido && pedido.valor != null ? fmtValorKz(pedido.valor, pedido.moeda) : (preco ? fmtValorKz(preco.valor, preco.moeda) : "—")}</span>
+            <span style={{ color: "#F59E0B", fontSize: "1.1em", fontWeight: 800 }}>{!actualizando && pedido && pedido.valor != null ? fmtValorKz(pedido.valor, pedido.moeda) : (preco ? fmtValorKz(preco.valor, preco.moeda) : "—")}</span>
           </span>
         </div>
         {caixaAviso}
-       {outroPlano && (
-  <div style={{
-    padding: "12px 14px",
-    borderRadius: 10,
-    marginBottom: 12,
-    fontSize: "0.84em",
-    lineHeight: 1.5,
-    background: "#F59E0B1F",
-    color: "#F59E0B"
-  }}>
-    Já tens uma referência pendente do plano {planoMostrado === "anual" ? "Anual" : "Mensal"}. Vamos verificar primeiro o estado dessa referência antes de mudar para o plano {plano === "anual" ? "Anual" : "Mensal"}. Se o pagamento estiver activo ou em processamento, a mudança não será efectuada.
-  </div>
-)}
+        {actualizando && <div role="status" style={{ color: "#A09880", fontSize: "0.9em", marginBottom: 16 }}>A actualizar o teu plano…</div>}
         {aProcurar && !pedido && <div style={{ color: "#A09880", fontSize: "0.9em", marginBottom: 16 }}>A verificar se já tens uma referência…</div>}
 
         {!pedido && !aProcurar && (
-          cfg.pode_criar_referencia !== true ? (
-            <div style={{ padding: "12px 14px", borderRadius: 10, background: "#F59E0B1F", color: "#F59E0B", fontSize: "0.84em", lineHeight: 1.5 }}>{cfg.mensagem || "Neste momento não é possível gerar uma referência."}</div>
-          ) : incerto ? (
+          incerto ? (
             <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A consultar…" : "Consultar estado"}</button>
+          ) : cfg.pode_criar_referencia !== true ? (
+            <div style={{ padding: "12px 14px", borderRadius: 10, background: "#F59E0B1F", color: "#F59E0B", fontSize: "0.84em", lineHeight: 1.5 }}>{cfg.mensagem || "Neste momento não é possível gerar uma referência."}</div>
           ) : (
             <button onClick={gerar} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>{aOcupar ? "A gerar a referência…" : "Gerar referência"}</button>
           )
         )}
 
-        {pedido && (
+        {pedido && !actualizando && (
           <>
             <div style={{ background: "#0D0D0D", border: "1px solid #1E1E1E", borderRadius: 14, padding: "6px 16px", marginBottom: 14 }}>
               <Linha rot="Beneficiário">JEZ CONSULTORIA</Linha>
@@ -5705,31 +5752,15 @@ function ReferenciaBaiPaga({ plano, preco, cfg, uid, onVoltar, onConfirmado, onA
             )}
 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
   {(emEspera || incerto) && (
-    <button
-      onClick={() => consultar(true)}
-      disabled={aOcupar}
-      style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}
-    >
+    <button onClick={() => consultar(true)} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>
       {aOcupar ? "A consultar…" : "Consultar estado"}
     </button>
   )}
-
-  {(podeNova || outroPlano) &&
-    !incerto &&
-    !emEspera &&
-    (cfg.pode_criar_referencia === true || outroPlano) && (
-      <button
-        onClick={gerar}
-        disabled={aOcupar}
-        style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}
-      >
-        {aOcupar
-          ? "A verificar…"
-          : outroPlano
-            ? `Verificar e mudar para ${plano === "anual" ? "Anual" : "Mensal"}`
-            : "Gerar nova referência"}
-      </button>
-    )}
+  {((podeNova && !incerto && !emEspera && cfg.pode_criar_referencia === true) || (outroPlano && !incerto)) && (
+    <button onClick={outroPlano ? () => gerar({ trocaPlano: true }) : gerar} disabled={aOcupar} style={{ ...S.btn, opacity: aOcupar ? 0.6 : 1 }}>
+      {aOcupar && outroPlano ? "A actualizar o teu plano…" : aOcupar ? "A gerar a referência…" : outroPlano ? "Tentar de novo" : "Gerar nova referência"}
+    </button>
+  )}
 </div>
           </>
         )}
@@ -5744,9 +5775,8 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
   //         merchant_reference = user_id  (liga o pagamento à conta)
   //         metadata = { plano, dentro_trial }
   //       A confirmação chega pelo webhook (ver doc do backend) e ativa o acesso.
-  // [DEV] REGRA DE PREÇO (aplicada na cobrança/renovação pelo backend):
-  //   - DENTRO do período de teste: 1º pagamento com 50% (mensal 500 / anual 5.000); renova a cheio.
-  //   - DEPOIS do período de teste: preço cheio (mensal 1.000 / anual 10.000).
+  // REGRA DE PREÇO: os valores aplicáveis e normais vêm sempre do servidor.
+  // A percentagem de desconto é calculada a partir desses valores; não é fixada no frontend.
   const [etapa, setEtapa] = useState("escolha"); // escolha | metodo
   const [plano, setPlano] = useState(planoInicial || "anual");
   const [aTrocarConta, setATrocarConta] = useState(false);
@@ -5763,13 +5793,20 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
   const NOME_PLANO = { anual: { periodo: "por ano", nome: "Anual" }, mensal: { periodo: "por mês", nome: "Mensal" } };
   const p = NOME_PLANO[plano];
   const prAtual = precoSrv(plano);
-  const dados = { valor: prAtual ? fmtValorKz(prAtual.valor, prAtual.moeda) : "—", cheio: prAtual && prAtual.normal != null && prAtual.normal > prAtual.valor ? fmtValorKz(prAtual.normal, prAtual.moeda) : null, periodo: p.periodo, nome: p.nome };
+  const precoAnual = precoSrv("anual");
+  // Durante o trial, o desconto anual é calculado sobre o preço de referência de 12.000 Kz.
+  // Os 10.000 Kz são o preço profissional/promocional normal, não a base deste desconto.
+  const normalAnualExibicao = dentroDoTeste && precoAnual ? 12000 : (precoAnual ? precoAnual.normal : null);
+  const normalAtualExibicao = dentroDoTeste && plano === "anual" && prAtual ? 12000 : (prAtual ? prAtual.normal : null);
+  const descontoAnualPct = precoAnual && normalAnualExibicao > precoAnual.valor
+    ? Math.round(((normalAnualExibicao - precoAnual.valor) / normalAnualExibicao) * 100) : 0;
+  const dados = { valor: prAtual ? fmtValorKz(prAtual.valor, prAtual.moeda) : "—", cheio: prAtual && normalAtualExibicao != null && normalAtualExibicao > prAtual.valor ? fmtValorKz(normalAtualExibicao, prAtual.moeda) : null, periodo: p.periodo, nome: p.nome };
+  const descontoPct = prAtual && normalAtualExibicao > prAtual.valor ? Math.round(((normalAtualExibicao - prAtual.valor) / normalAtualExibicao) * 100) : 0;
   const modo = cd ? cd.modo : null;
   const pagIndisponivel = cd && (modo === "manutencao" || cd.pagamentos_temporariamente_indisponiveis === true);
   // O BAI Paga é o único método. Só é possível quando o servidor o AUTORIZA explicitamente (campo ausente = não autorizado).
   const metodoPossivel = cd && !pagIndisponivel && modo === "bai_paga" && cd.pagamentos_bai_paga_disponiveis === true;
   const etapaEf = etapa === "metodo" && (!metodoPossivel || !prAtual) ? "escolha" : etapa; // sem método fiável não se avança
-  const pcPoupa = (pl) => { const pr = precoSrv(pl); return pr && pr.normal && pr.valor < pr.normal ? Math.round((1 - pr.valor / pr.normal) * 100) : null; };
 
   // ── PÁGINA 1 — ESCOLHA DO PLANO ──
   if (etapaEf === "escolha") {
@@ -5787,7 +5824,7 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
               <div style={{ display: "flex", alignItems: "center", gap: 16, marginBottom: 18 }}>
                 <AnelContagem diasRestantes={diasRestantes} />
                 <div>
-                  <div style={{ fontSize: "1.15em", fontWeight: 800, color: "#F59E0B", lineHeight: 1.2 }}>{pcPoupa("anual") ? `Paga agora e poupa ${pcPoupa("anual")}%` : "Paga agora"}</div>
+                  <div style={{ fontSize: "1.15em", fontWeight: 800, color: "#F59E0B", lineHeight: 1.2 }}>{descontoPct > 0 ? `Paga agora e poupa ${descontoPct}%` : "Paga agora e garante o teu plano"}</div>
                   <div style={{ fontSize: "0.82em", color: "#A09880", marginTop: 4, lineHeight: 1.4 }}>
                     Só enquanto durar o teu período gratuito.
                   </div>
@@ -5826,7 +5863,7 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
           <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 22 }}>
             <button onClick={() => setPlano("anual")}
               style={{ position: "relative", textAlign: "left", background: plano === "anual" ? "#F59E0B12" : "#0A0A0A", border: `2px solid ${plano === "anual" ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 16, padding: "16px 18px", cursor: "pointer", fontFamily: "inherit" }}>
-              <div style={{ position: "absolute", top: -10, right: 16, background: dentroDoTeste ? "#22C55E" : "#F59E0B", color: "#000", fontSize: "0.68em", fontWeight: 800, padding: "3px 10px", borderRadius: 20 }}>{dentroDoTeste && pcPoupa("anual") ? `POUPA ${pcPoupa("anual")}%` : "MAIS ESCOLHIDO"}</div>
+              <div style={{ position: "absolute", top: -10, right: 16, background: dentroDoTeste ? "#22C55E" : "#F59E0B", color: "#000", fontSize: "0.68em", fontWeight: 800, padding: "3px 10px", borderRadius: 20 }}>{dentroDoTeste && descontoAnualPct > 0 ? `POUPA ${descontoAnualPct}%` : "MAIS ESCOLHIDO"}</div>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                 <div style={{ width: 22, height: 22, borderRadius: "50%", border: `2px solid ${plano === "anual" ? "#F59E0B" : "#444"}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                   {plano === "anual" && <div style={{ width: 11, height: 11, borderRadius: "50%", background: "#F59E0B" }} />}
@@ -5834,8 +5871,8 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
                 <div style={{ flex: 1 }}>
                   <div style={{ fontSize: "0.95em", fontWeight: 800, color: "#E8E0D0" }}>Anual</div>
                   <div style={{ fontSize: "0.78em", color: "#8A8070", marginTop: 2 }}>
-                    {precoSrv("anual")
-                      ? <>{precoSrv("anual").normal > precoSrv("anual").valor && <><span style={{ textDecoration: "line-through" }}>{fmtValorKz(precoSrv("anual").normal, precoSrv("anual").moeda)}</span> &nbsp;</>}<span style={{ color: "#22C55E", fontWeight: 700 }}>{fmtValorKz(precoSrv("anual").valor, precoSrv("anual").moeda)}</span> por ano</>
+                    {precoAnual
+                      ? <>{normalAnualExibicao > precoAnual.valor && <><span style={{ textDecoration: "line-through" }}>{fmtValorKz(normalAnualExibicao, precoAnual.moeda)}</span> &nbsp;</>}<span style={{ color: "#22C55E", fontWeight: 700 }}>{fmtValorKz(precoAnual.valor, precoAnual.moeda)}</span> por ano</>
                       : "Preço por confirmar"}
                   </div>
                 </div>
@@ -5878,8 +5915,11 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
           )}
 
           <p style={{ fontSize: "0.8em", color: "#8A8070", textAlign: "center", lineHeight: 1.6, marginTop: 18 }}>
-            Precisas de ajuda? Fala com o suporte da Klaco:{" "}
-            <a href={`mailto:${CONTACTOS.suporte}`} style={{ color: "#F59E0B", textDecoration: "none", fontWeight: 600 }}>{CONTACTOS.suporte}</a>
+            Precisas de ajuda a pagar? Fala connosco no WhatsApp:{" "}
+            <a href={`https://wa.me/${CONTACTOS.whatsapp}`} target="_blank" rel="noopener noreferrer" style={{ color: "#F59E0B", textDecoration: "none", fontWeight: 700 }}>+244 {CONTACTOS.whatsappTexto}</a>
+            <br />
+            Sem WhatsApp? Escreve para{" "}
+            <a href={`mailto:${CONTACTOS.invoice}`} style={{ color: "#F59E0B", textDecoration: "none", fontWeight: 600 }}>{CONTACTOS.invoice}</a>
           </p>
 
           {onEliminarConta && (
@@ -5935,7 +5975,7 @@ function BottomNav({ active, onHome, onGoals, onCharts, onSettings }) {
 }
 
 // ── SISTEMA DE CONVITES ───────────────────────────────────────────────────────
-function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodigo, onGuia }) {
+function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodigo, onFaq }) {
   const [copied, setCopied] = useState(null); // "codigo" | "msg"
   const [aObter, setAObter] = useState(false);
   const nivel = getNivel(diasAtivos);
@@ -5948,7 +5988,7 @@ function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodig
   const saldo = convite && convite.saldo ? convite.saldo : null;
   const codigo = estado === "ok" && convite.codigo ? convite.codigo : null; // código oficial, gerado só pelo servidor
   const link = codigo ? `https://klaco.app/?ref=${codigo}` : null;
-  const msgPartilha = link ? `Descobri a Klaco — diz-me todos os dias quanto posso gastar, sem culpa. Entra pelo meu convite: ${link}` : "";
+  const msgPartilha = link ? mensagemConvite(link) : "";
   const num = (v) => { const n = Number(v); return Number.isFinite(n) ? String(Math.max(0, Math.floor(n))) : "—"; };
 
   const copiar = async (chave, texto) => {
@@ -5959,6 +5999,9 @@ function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodig
   };
   const handleWhatsApp = () => { if (msgPartilha) window.open(`https://wa.me/?text=${encodeURIComponent(msgPartilha)}`, "_blank"); };
   const obter = async () => { if (aObter) return; setAObter(true); try { await onObterCodigo(); } finally { setAObter(false); } };
+  // O código oficial é pedido ao servidor automaticamente quando o programa está disponível mas ainda não há código.
+  const tentouObter = useRef(false);
+  useEffect(() => { if (estado === "ok" && !codigo && !tentouObter.current) { tentouObter.current = true; obter(); } }, [estado, codigo]);   // eslint-disable-line
   const cartao = { background: "#0F0F0F", border: "1px solid #1E1E1E", borderRadius: 14, padding: "14px 16px" };
   const Numero = ({ rotulo, valor, cor }) => (
     <div style={{ ...cartao, textAlign: "center", padding: "14px 8px" }}>
@@ -6021,8 +6064,7 @@ function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodig
               </div>
             ) : (
               <div style={{ ...cartao, marginBottom: 16 }}>
-                <div style={{ fontSize: "0.86em", color: "#A09880", lineHeight: 1.6, marginBottom: 12 }}>Ainda não tens um código. Pede o teu código oficial à Klaco.</div>
-                <button onClick={obter} disabled={aObter} style={{ ...S.btn, opacity: aObter ? 0.6 : 1 }}>{aObter ? "A obter…" : "Obter o meu código"}</button>
+                <div style={{ fontSize: "0.86em", color: "#A09880", lineHeight: 1.6 }}>{aObter ? "A obter o teu código…" : "Não foi possível obter o teu código. Volta a abrir este ecrã daqui a pouco."}</div>
               </div>
             )}
 
@@ -6044,29 +6086,18 @@ function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodig
               </>
             )}
 
-            {/* Condições */}
-            <div style={{ background: "linear-gradient(135deg,#0A1A0A,#081208)", border: "1px solid #22C55E40", borderRadius: 16, padding: "18px", margin: "10px 0 20px" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-                <Icone nome="gift" size={28} color="#F59E0B" />
-                <div style={{ fontSize: "1em", fontWeight: 800, color: "#22C55E" }}>Como ganhas meses</div>
-              </div>
-              <ul style={{ margin: "0 0 0 18px", fontSize: "0.82em", color: "#A09880", lineHeight: 1.7 }}>
-                <li>Cada amigo novo que se regista pelo teu link e faz o <strong style={{ color: "#C8C0B0" }}>primeiro pagamento válido</strong> dá-te 1 mês.</li>
-                <li>O mês fica primeiro <strong style={{ color: "#C8C0B0" }}>em validação</strong>; só depois fica disponível.</li>
-                <li>As renovações do mesmo amigo não dão novos meses.</li>
-                <li>Os meses acumulam sem limite, não se trocam por dinheiro nem se passam a outra conta.</li>
-                <li>São usados um de cada vez, quando o teu acesso válido terminar e não houver pagamento pendente.</li>
-              </ul>
-            </div>
-
             {codigo && (
               <>
-                <div style={{ fontSize: "0.68em", fontWeight: 700, letterSpacing: "0.1em", color: "#9F9582", marginBottom: 10 }}>A MENSAGEM QUE PARTILHAS</div>
                 <div style={{ ...cartao, padding: "16px", marginBottom: 16 }}>
-                  <div style={{ fontSize: "0.88em", color: "#A09880", lineHeight: 1.6 }}>
-                    "Descobri a Klaco — diz-me todos os dias quanto posso gastar, sem culpa. Entra pelo meu convite:"
+                  <div style={{ fontSize: "0.9em", color: "#E8E0D0", lineHeight: 1.6 }}>
+                    Convida os teus amigos. Se alguém pagar a KLACO usando o teu link, ganhas 1 mês grátis.
                   </div>
                   <div style={{ marginTop: 10, fontSize: "0.75em", color: "#9F9582", fontFamily: "monospace", wordBreak: "break-all" }}>{link}</div>
+                  {onFaq && (
+                    <button onClick={onFaq} style={{ marginTop: 10, background: "transparent", border: "none", padding: 0, color: "#F59E0B", fontWeight: 700, fontSize: "0.82em", cursor: "pointer", fontFamily: "inherit" }}>
+                      Ver perguntas frequentes
+                    </button>
+                  )}
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <button onClick={handleWhatsApp} style={{
@@ -6086,10 +6117,6 @@ function ConviteScreen({ convite, diasAtivos, onBack, onRecarregar, onObterCodig
               </>
             )}
           </>
-        )}
-
-        {onGuia && estado === "ok" && (
-          <button onClick={onGuia} style={{ width: "100%", background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.88em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", marginTop: 14, padding: 8 }}>Como funcionam os convites?</button>
         )}
 
         {/* Todos os níveis */}
@@ -7259,9 +7286,9 @@ function AdminScreen({ onBack, onGuia }) {
         )}
         {onGuia && <button onClick={onGuia} style={{ background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.84em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", padding: "0 0 10px" }}>Como funciona este painel?</button>}
 
-        <div style={{ display: "flex", gap: 6, marginBottom: 14 }}>
+        <div style={{ display: "flex", gap: 6, marginBottom: 14, overflowX: "auto" }} className="klaco-hscroll">
           {[["utilizadores", "Utilizadores"], ["pagamentos", "Pagamentos"], ["convites", "Convites"], ["notificacoes", "Notificações"]].map(([id, rot]) => (
-            <button key={id} onClick={() => setAba(id)} style={{ flex: 1, padding: "10px 6px", borderRadius: 12, background: aba === id ? "#F59E0B" : "transparent", border: `1px solid ${aba === id ? "#F59E0B" : "#2A2A2A"}`, color: aba === id ? "#080808" : "#A09880", fontSize: "0.84em", fontWeight: 800, cursor: "pointer", fontFamily: "inherit" }}>{rot}</button>
+            <button key={id} onClick={() => setAba(id)} style={{ flex: "1 0 auto", padding: "10px 12px", borderRadius: 12, background: aba === id ? "#F59E0B" : "transparent", border: `1px solid ${aba === id ? "#F59E0B" : "#2A2A2A"}`, color: aba === id ? "#080808" : "#A09880", fontSize: "0.84em", fontWeight: 800, cursor: "pointer", fontFamily: "inherit" }}>{rot}</button>
           ))}
         </div>
 
@@ -8211,17 +8238,28 @@ export default function App() {
     const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid) return;
     const rs = await conviteSaldo();
     if (!mesmaSessao(uid, sessao) || (rs.uid && rs.uid !== uid)) return;
-    if (!rs.ok) { setConvite({ estado: rs.rede ? "erro" : "indisponivel", uid, codigo: null, saldo: null }); return; }
+    if (!rs.ok) { setConvite({ estado: rs.rede ? "erro" : "indisponivel", uid, codigo: null, saldo: rs.saldo || null }); return; }
     const c = typeof rs.saldo.codigo_convite === "string" ? rs.saldo.codigo_convite.trim().toUpperCase() : "";
-    setConvite({ estado: "ok", uid, codigo: REGEX_CODIGO_CONVITE.test(c) ? c : null, saldo: rs.saldo });
+    const cod = REGEX_CODIGO_CONVITE.test(c) ? c : null;
+    setConvite({ estado: "ok", uid, codigo: cod, saldo: rs.saldo });
+    return cod;
   };
   // Pede o código oficial (só o servidor o gera) quando o programa está disponível mas ainda não há código.
   const obterCodigoConvite = async () => {
     const uid = userIdRef.current; const sessao = sessaoId.current; if (!uid) return;
     const rc = await conviteObterCodigo();
     if (!mesmaSessao(uid, sessao) || (rc.uid && rc.uid !== uid)) return;
-    if (rc.ok) setConvite(prev => prev.uid === uid ? { ...prev, estado: "ok", codigo: rc.codigo } : prev);
-    else await carregarConvite();
+    if (rc.ok) { setConvite(prev => prev.uid === uid ? { ...prev, estado: "ok", codigo: rc.codigo } : prev); return rc.codigo || null; }
+    return await carregarConvite();
+  };
+  // Convidar amigos: abre directamente o WhatsApp com a mensagem e o link oficial do utilizador. O código continua a ser gerado só pelo servidor.
+  const convidarPorWhatsApp = async () => {
+    const uid = userIdRef.current; if (!uid) return;
+    let cod = convite.uid === uid && convite.estado === "ok" ? convite.codigo : null;
+    if (!cod) { cod = await carregarConvite(); if (!cod) cod = await obterCodigoConvite(); }
+    if (!cod || userIdRef.current !== uid) { setScreen("convite"); return; }      // programa indisponível ou sem código: o ecrã do convite explica o estado
+    const url = `https://wa.me/?text=${encodeURIComponent(mensagemConvite(`https://klaco.app/?ref=${cod}`))}`;
+    if (!window.open(url, "_blank")) window.location.assign(url);
   };
   // Associação do convidado: só depois de autenticado, só por convite_registar (nunca em perfis.dados nem em localStorage), só uma
   // tentativa de cada vez e só para a conta a que o código foi ligado (refConviteElegivel = conta nova desta sessão).
@@ -9255,7 +9293,7 @@ export default function App() {
         </>
       )}
       {screen === "admin"      && isAdmin && <AdminScreen onBack={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "administracao", modo: "manual" })} />}
-      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onBack={() => setScreen("dashboard")} onAlterarPin={(pinPronto && pinSrv.dados.pin_configurado && pinSrv.dados.pin_seguro_disponivel) ? () => setScreen("alterarPin") : null} onConfigurarPin={(pinPronto && !pinSrv.dados.pin_migrado && !pinSrv.dados.pin_configurado && pinSrv.dados.pin_seguro_disponivel) ? () => setScreen("configurarPin") : null} onEliminarConta={() => setScreen("eliminarConta")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={textoPlano + (pagamentoPendenteSrv ? " · pagamento por confirmar" : "")} acesso={infoAcesso} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft}
+      {screen === "settings"   && <SettingsScreen docsLegais={docsLegaisVigentes} state={state} onBack={() => setScreen("dashboard")} onAlterarPin={(pinPronto && pinSrv.dados.pin_configurado && pinSrv.dados.pin_seguro_disponivel) ? () => setScreen("alterarPin") : null} onConfigurarPin={(pinPronto && !pinSrv.dados.pin_migrado && !pinSrv.dados.pin_configurado && pinSrv.dados.pin_seguro_disponivel) ? () => setScreen("configurarPin") : null} onEliminarConta={() => setScreen("eliminarConta")} onEditarDados={() => setScreen("editarDados")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} onGuias={() => setScreen("guias")} onConvidarAmigos={convidarPorWhatsApp} onVerDespesas={() => setScreen("todasDespesas")} onVerEntradas={() => setScreen("todasEntradas")} onOpenConvite={() => setScreen("convite")} onVerEtiquetas={() => setScreen("etiquetas")} onOpenPlano={() => setMostrarPagarJa(true)} planoSub={textoPlano + (pagamentoPendenteSrv ? " · pagamento por confirmar" : "")} acesso={infoAcesso} onOpenAvaliacao={() => { setAvaliacaoManual(true); setMostrarAvaliacao(true); }} isAdmin={isAdmin} onOpenAdmin={() => setScreen("admin")} onLogout={handleLogout} diasTeste={trialDaysLeft}
                                      pushCtx={userId ? { uid: userId, sessao: () => ({ uid: userIdRef.current, sessao: sessaoId.current }), mesma: mesmaSessao } : null} onPushDisponivel={setWebPushOk} onGuiaPush={() => setGuiaAtivo({ id: "notificacoes", modo: "manual" })} />}
       {screen === "configurarPin" && <PinSeguroScreen key="cfg2" finalidade="configurar_pin" uid={userId} onConcluido={async () => { await carregarPin(); setPinSessaoOk(userId); setScreen("settings"); }} onFechar={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "seguranca-pin", modo: "manual" })} />}
       {screen === "alterarPin" && <PinSeguroScreen key="alt" finalidade="alterar_pin" uid={userId} onConcluido={carregarPin} onFechar={() => setScreen("settings")} onGuia={() => setGuiaAtivo({ id: "seguranca-pin", modo: "manual" })} />}
@@ -9263,10 +9301,9 @@ export default function App() {
       {screen === "etiquetas"  && <EtiquetasScreen etiquetasCustom={state.etiquetasCustom || {}} onDelete={handleDeleteEtiqueta} onBack={() => setScreen("settings")} />}
       {screen === "editarDados" && <EditarDadosScreen state={state} onSave={handleSettingsSave} onBack={() => setScreen("settings")} reinicioOk={reinicioOk} onReiniciar={() => setScreen("reiniciar")} />}
       {screen === "reiniciar"   && <ReiniciarVidaFinanceiraScreen state={state} pendente={reinicioPendente} onVoltar={() => setScreen("settings")} onExecutar={handleReiniciar} onVerificar={handleVerificarReinicio} onConcluir={() => setScreen("dashboard")} />}
-      {screen === "guias"       && <GuiasScreen guias={ordenarGuias(guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk, pinSeguroOk: pinMigradoGuia, eliminacaoOk }), condicaoSrv)} visualizados={guiasVistos()} onBack={() => setScreen("settings")}
+      {screen === "guias"       && <GuiasScreen guias={ordenarGuias(guiasDisponiveis({ reinicioOk, pagamentosOk: cfgBai, convitesOk, admin: isAdmin, condicao: condicaoSrv, webPushOk, pinSeguroOk: pinMigradoGuia, eliminacaoOk }), condicaoSrv)} visualizados={guiasVistos()} mostrarFaqConvites={!!convitesOk} onBack={() => setScreen("settings")}
                                      onVer={(g) => { if (g.ecra && g.ecra !== screen) setScreen(g.ecra); setGuiaAtivo({ id: g.id, modo: "manual", voltarA: "guias" }); }} />}
-      {screen === "convite"     && <ConviteScreen convite={convite.uid === userId ? convite : { estado: "a_carregar" }} diasAtivos={diasAtivos} onBack={() => setScreen("dashboard")} onRecarregar={carregarConvite} onObterCodigo={obterCodigoConvite}
-                                              onGuia={convitesOk ? () => setGuiaAtivo({ id: "convites", modo: "manual" }) : null} />}
+      {screen === "convite"     && <ConviteScreen convite={convite.uid === userId ? convite : { estado: "a_carregar" }} diasAtivos={diasAtivos} onBack={() => setScreen("dashboard")} onRecarregar={carregarConvite} onFaq={() => setScreen("guias")} onObterCodigo={obterCodigoConvite} />}
       {screen === "add"        && <AddExpenseScreen onSave={handleAddExpense} onBack={() => setScreen("dashboard")}
                                     despesasAnteriores={state.despesas}
                                     etiquetasCustom={state.etiquetasCustom || {}}
@@ -9314,12 +9351,12 @@ export default function App() {
         />
       )}
 
-      {/* Guias e novidades */}
+      {/* Perguntas frequentes (guias) */}
       {renderGuia()}
 
       {/* Notificações */}
       {mostrarNotificacoes && (
-        <NotificacoesModal itens={notificacoes} onFechar={() => setMostrarNotificacoes(false)} onMarcarLidas={marcarLidas} />
+        <NotificacoesModal itens={notificacoes} onFechar={() => setMostrarNotificacoes(false)} onMarcarLidas={marcarLidas} onConvidar={() => { setMostrarNotificacoes(false); convidarPorWhatsApp(); }} />
       )}
 
       {/* Convite a partilhar no Instagram — só para 4-5 estrelas, uma vez */}
