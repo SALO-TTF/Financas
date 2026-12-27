@@ -2333,31 +2333,74 @@ function DocumentoLegal({ docId, onFechar, onAbrir, docs = DOCS_LEGAIS, leituraO
 }
 // Visto de aceitação dos Termos (desmarcado por defeito). "Termos de Uso" abre o documento completo.
 // bloqueado=true: os Termos ainda não foram lidos até ao fim; o visto não pode ser marcado.
+
 function VistoTermos({ marcado, onMudar, onAbrir, bloqueado = false }) {
-  const link = { color: "#F59E0B", fontWeight: 700, textDecoration: "underline", cursor: "pointer", background: "none", border: "none", padding: 0, fontFamily: "inherit", fontSize: "inherit" };
+  const link = {
+    color: "#F59E0B",
+    fontWeight: 700,
+    textDecoration: "underline",
+    cursor: "pointer",
+    background: "none",
+    border: "none",
+    padding: 0,
+    fontFamily: "inherit",
+    fontSize: "inherit"
+  };
+
   return (
     <div style={{ marginBottom: 14 }}>
       <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-        <button type="button" role="checkbox" aria-checked={marcado} aria-disabled={bloqueado} disabled={bloqueado} aria-label="Li e aceito os Termos de Uso da KLACO" onClick={() => { if (!bloqueado) onMudar(!marcado); }}
-          style={{ width: 24, height: 24, flexShrink: 0, borderRadius: 7, border: `2px solid ${marcado ? "#F59E0B" : "#5A5245"}`, background: marcado ? "#F59E0B" : "transparent", cursor: bloqueado ? "not-allowed" : "pointer", opacity: bloqueado ? 0.4 : 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, marginTop: 1 }}>
-          {marcado && <Icone nome="check" size={15} style={{ color: "#1A1203" }} />}
-        </button>
-        <div style={{ fontSize: "0.88em", color: "#C9C0AE", lineHeight: 1.5 }}>
-          Li e aceito os <button type="button" style={link} onClick={() => onAbrir("termos")}>Termos de Uso</button> da KLACO.
-          {bloqueado && (
-            <div style={{ fontSize: "0.88em", color: "#F59E0B", marginTop: 4 }}>
-              Abre os <button type="button" style={{ ...link, fontWeight: 600 }} onClick={() => onAbrir("termos")}>Termos de Uso</button> e lê até ao fim para poderes aceitar.
-            </div>
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={marcado}
+          aria-disabled={bloqueado}
+          disabled={bloqueado}
+          aria-label="Li e aceito os Termos de Uso da KLACO"
+          onClick={() => {
+            if (!bloqueado) onMudar(!marcado);
+          }}
+          style={{
+            width: 24,
+            height: 24,
+            flexShrink: 0,
+            borderRadius: 7,
+            border: `2px solid ${marcado ? "#F59E0B" : "#5A5245"}`,
+            background: marcado ? "#F59E0B" : "transparent",
+            cursor: bloqueado ? "not-allowed" : "pointer",
+            opacity: bloqueado ? 0.4 : 1,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 0,
+            marginTop: 1
+          }}
+        >
+          {marcado && (
+            <Icone nome="check" size={15} style={{ color: "#1A1203" }} />
           )}
+        </button>
+
+        <div style={{
+          fontSize: "0.88em",
+          color: "#C9C0AE",
+          lineHeight: 1.5
+        }}>
+          Li e aceito os{" "}
+          <button
+            type="button"
+            style={link}
+            onClick={() => onAbrir("termos")}
+          >
+            Termos de Uso
+          </button>{" "}
+          da KLACO.
         </div>
-      </div>
-      <div style={{ fontSize: "0.78em", color: "#8A8070", lineHeight: 1.5, marginTop: 8, paddingLeft: 34 }}>
-        Vê também a <button type="button" style={{ ...link, fontWeight: 600 }} onClick={() => onAbrir("reembolso")}>Política de Reembolso</button> e
-        a <button type="button" style={{ ...link, fontWeight: 600 }} onClick={() => onAbrir("seguranca")}>Política de Segurança</button>.
       </div>
     </div>
   );
 }
+
 // Confirmação obrigatória da versão legal vigente (registo sem aceitação gravada, login ou reabertura
 // da app). Mostra os textos da versão "versao" (docs) e regista exactamente essa versão.
 // Só fecha depois de o Supabase confirmar a gravação (onAceite volta a verificar o estado).
@@ -2562,25 +2605,76 @@ function AuthScreen({ onAuth }) {
           </>
         )}
 
-        {modo === "criar" && !otpEnviado && (
-          <>
-            <h2 style={S.setupTitle}>Cria a tua conta</h2>
-            {campoId(false)}
-            <VistoTermos marcado={aceitouTermos} onMudar={(v) => { setAceitouTermos(v); setErro(""); }} onAbrir={setDocLegal} bloqueado={!termosLidos} />
-            {msgErro}
-            <button onClick={() => submeter(true)} disabled={aLigar || !aceitouTermos}
-              style={{ ...S.btn, opacity: (idValido && aceitouTermos && !aLigar) ? 1 : 0.5, marginBottom: 12 }}>
-              {aLigar ? "Um momento…" : "Continuar"}
-            </button>
-            <p style={{ fontSize: "0.76em", color: "#8A8070", lineHeight: 1.5, textAlign: "center", marginBottom: 14 }}>
-              Ao criar conta confirmas que tens 18 anos ou mais.
-            </p>
-            <button onClick={() => { setModo("inicio"); setErro(""); }}
-              style={{ width: "100%", background: "transparent", border: "none", color: "#8A8070", fontSize: "0.85em", cursor: "pointer", fontFamily: "inherit" }}>
-              ← Voltar
-            </button>
-          </>
-        )}
+       
+            {modo === "criar" && !otpEnviado && (
+              <>
+                <h2 style={S.setupTitle}>
+                  O teu dinheiro ao teu controlo.
+                </h2>
+            
+                <p style={{ ...S.setupSub, marginBottom: 8 }}>
+                  Criar a tua conta
+                </p>
+            
+                <p style={{ ...S.setupSub, marginBottom: 16 }}>
+                  Insere o teu email ou telefone
+                </p>
+            
+                <div style={S.field}>
+                  <input
+                    type="text"
+                    inputMode="text"
+                    autoCapitalize="none"
+                    value={email}
+                    onChange={e => setEmail(e.target.value)}
+                    placeholder="Email ou telefone"
+                    style={S.input}
+                  />
+                </div>
+            
+                <VistoTermos
+                  marcado={aceitouTermos}
+                  onMudar={(v) => {
+                    setAceitouTermos(v);
+                    setErro("");
+                  }}
+                  onAbrir={setDocLegal}
+                  bloqueado={!termosLidos}
+                />
+            
+                {msgErro}
+            
+                <button
+                  onClick={() => submeter(true)}
+                  disabled={aLigar || !aceitouTermos}
+                  style={{
+                    ...S.btn,
+                    opacity: (idValido && aceitouTermos && !aLigar) ? 1 : 0.5,
+                    marginBottom: 12
+                  }}
+                >
+                  {aLigar ? "Um momento…" : "Continuar"}
+                </button>
+            
+                <button
+                  onClick={() => {
+                    setModo("inicio");
+                    setErro("");
+                  }}
+                  style={{
+                    width: "100%",
+                    background: "transparent",
+                    border: "none",
+                    color: "#8A8070",
+                    fontSize: "0.85em",
+                    cursor: "pointer",
+                    fontFamily: "inherit"
+                  }}
+                >
+                  ← Voltar
+                </button>
+              </>
+            )}
 
         {modo === "entrar" && !otpEnviado && (
           <>
