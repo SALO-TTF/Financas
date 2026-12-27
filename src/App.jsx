@@ -6074,9 +6074,7 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
             </div>
           ) : null}
          
-          {onComoPagar && (
-            <button onClick={onComoPagar} style={{ width: "100%", background: "transparent", border: "none", color: "#F59E0B", fontSize: "0.88em", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", marginTop: 10, padding: 8 }}>Como pagar?</button>
-          )}
+
 
           <p style={{ fontSize: "0.8em", color: "#8A8070", textAlign: "center", lineHeight: 1.6, marginTop: 18 }}>
             Precisas de ajuda a pagar? Fala connosco no WhatsApp:{" "}
