@@ -957,16 +957,36 @@ const ROTULO_CONDICAO = {
 };
 const COR_CONDICAO = { administrador: "#F59E0B", trial_activo: "#F59E0B", trial_terminado: "#EF4444", subscricao_activa: "#22C55E", acesso_recompensa: "#22C55E", acesso_expirado: "#EF4444", requer_verificacao: "#3B82F6", pagamento_pendente: "#F59E0B" };
 // Preço de um plano a partir de appypay-config-pagamentos (array de planos ou objecto indexado por plano).
+
 function precoDoPlano(planos, plano) {
   let item = null;
-  if (Array.isArray(planos)) item = planos.find(x => x && x.plano === plano) || null;
-  else if (planos && typeof planos === "object") item = (planos[plano] && typeof planos[plano] === "object") ? { plano, ...planos[plano] } : (planos.plano === plano ? planos : null);
+
+  if (Array.isArray(planos)) {
+    item = planos.find(x => x && x.plano === plano) || null;
+  } else if (planos && typeof planos === "object") {
+    item = (planos[plano] && typeof planos[plano] === "object")
+      ? { plano, ...planos[plano] }
+      : (planos.plano === plano ? planos : null);
+  }
+
   if (!item) return null;
+
   const aplicavel = Number(item.valor_aplicavel);
   if (!Number.isFinite(aplicavel)) return null;
+
   const normal = Number(item.preco_normal);
-  return { valor: aplicavel, normal: Number.isFinite(normal) ? normal : null, moeda: item.moeda || "AOA" };
+  const referencia = Number(item.preco_referencia);
+
+  return {
+    valor: aplicavel,
+    normal: Number.isFinite(normal) ? normal : null,
+    precoReferencia: Number.isFinite(referencia) && referencia > 0
+      ? referencia
+      : null,
+    moeda: item.moeda || "AOA"
+  };
 }
+
 
 // Camada fina sobre o Supabase. A lógica da app não muda; estas funções só ligam
 // o estado existente à base de dados. RLS garante que cada utilizador só toca no
@@ -6058,16 +6078,39 @@ function TrialExpiredScreen({ planoInicial, dentroDoTeste: dentroDoTesteLocal = 
   const dentroDoTeste = cd && typeof cd.dentro_do_trial === "boolean" ? cd.dentro_do_trial : dentroDoTesteLocal;
   const NOME_PLANO = { anual: { periodo: "por ano", nome: "Anual" }, mensal: { periodo: "por mês", nome: "Mensal" } };
   const p = NOME_PLANO[plano];
-  const prAtual = precoSrv(plano);
-  const precoAnual = precoSrv("anual");
-  // Durante o trial, o desconto anual é calculado sobre o preço de referência de 12.000 Kz.
-  // Os 10.000 Kz são o preço profissional/promocional normal, não a base deste desconto.
-  const normalAnualExibicao = dentroDoTeste && precoAnual ? 12000 : (precoAnual ? precoAnual.normal : null);
-  const normalAtualExibicao = dentroDoTeste && plano === "anual" && prAtual ? 12000 : (prAtual ? prAtual.normal : null);
-  const descontoAnualPct = precoAnual && normalAnualExibicao > precoAnual.valor
-    ? Math.round(((normalAnualExibicao - precoAnual.valor) / normalAnualExibicao) * 100) : 0;
-  const dados = { valor: prAtual ? fmtValorKz(prAtual.valor, prAtual.moeda) : "—", cheio: prAtual && normalAtualExibicao != null && normalAtualExibicao > prAtual.valor ? fmtValorKz(normalAtualExibicao, prAtual.moeda) : null, periodo: p.periodo, nome: p.nome };
-  const descontoPct = prAtual && normalAtualExibicao > prAtual.valor ? Math.round(((normalAtualExibicao - prAtual.valor) / normalAtualExibicao) * 100) : 0;
+ 
+const prAtual = precoSrv(plano);
+const precoAnual = precoSrv("anual");
+
+const normalAnualExibicao = precoAnual
+  ? (precoAnual.precoReferencia || precoAnual.normal)
+  : null;
+
+const normalAtualExibicao = plano === "anual"
+  ? normalAnualExibicao
+  : (prAtual ? prAtual.normal : null);
+
+const descontoAnualPct = precoAnual && normalAnualExibicao > precoAnual.valor
+  ? Math.round(
+      ((normalAnualExibicao - precoAnual.valor) / normalAnualExibicao) * 100
+    )
+  : 0;
+
+const dados = {
+  valor: prAtual ? fmtValorKz(prAtual.valor, prAtual.moeda) : "—",
+  cheio: prAtual && normalAtualExibicao != null && normalAtualExibicao > prAtual.valor
+    ? fmtValorKz(normalAtualExibicao, prAtual.moeda)
+    : null,
+  periodo: p.periodo,
+  nome: p.nome
+};
+
+const descontoPct = prAtual && normalAtualExibicao > prAtual.valor
+  ? Math.round(
+      ((normalAtualExibicao - prAtual.valor) / normalAtualExibicao) * 100
+    )
+  : 0;
+
   const modo = cd ? cd.modo : null;
   const pagIndisponivel = cd && (modo === "manutencao" || cd.pagamentos_temporariamente_indisponiveis === true);
   // O BAI Paga é o único método. Só é possível quando o servidor o AUTORIZA explicitamente (campo ausente = não autorizado).
