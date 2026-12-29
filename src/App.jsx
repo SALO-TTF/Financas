@@ -6172,7 +6172,11 @@ const descontoPct = prAtual && normalAtualExibicao > prAtual.valor
           <div style={{ display: "flex", flexDirection: "column", gap: 10, marginBottom: 22 }}>
             <button   onClick={() => {     setPlano("anual");     setEtapa("metodo");   }}   disabled={!metodoPossivel || !precoAnual}
               style={{ position: "relative", textAlign: "left", background: plano === "anual" ? "#F59E0B12" : "#0A0A0A", border: `2px solid ${plano === "anual" ? "#F59E0B" : "#1E1E1E"}`, borderRadius: 16, padding: "16px 18px", cursor: "pointer", fontFamily: "inherit" }}>
-              <div style={{ position: "absolute", top: -10, right: 16, background: dentroDoTeste ? "#22C55E" : "#F59E0B", color: "#000", fontSize: "0.68em", fontWeight: 800, padding: "3px 10px", borderRadius: 20 }}>{descontoAnualPct > 0 ? (dentroDoTeste ? `−${descontoAnualPct}%` : `−${fmtValorKz(normalAnualExibicao - precoAnual.valor, precoAnual.moeda)}`) : "MAIS ESCOLHIDO"}</div>
+              <div style={{ position: "absolute", top: -10, right: 16, background: dentroDoTeste ? "#22C55E" : "#F59E0B", color: "#000", fontSize: "0.68em", fontWeight: 800, padding: "3px 10px", borderRadius: 20 }}>{descontoAnualPct > 0
+                  ? (dentroDoTeste
+                      ? `POUPA ${descontoAnualPct}%`
+                      : `POUPA ${fmtValorKz(normalAnualExibicao - precoAnual.valor, precoAnual.moeda)}`)
+                  : "MAIS ESCOLHIDO"}</div>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                 <div style={{ width: 22, height: 22, borderRadius: "50%", border: `2px solid ${plano === "anual" ? "#F59E0B" : "#444"}`, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                   {plano === "anual" && <div style={{ width: 11, height: 11, borderRadius: "50%", background: "#F59E0B" }} />}
