@@ -239,7 +239,7 @@ export const DOCS_LEGAIS = {
       "blocos": [
         {
           "l": [
-            "Passados os 7 dias úteis, e se não for a situação acima nenhuma das situações acima, o período que pagaste mantém-se até ao fim.",
+            "Passados os 7 dias úteis, o período que pagaste mantém-se até ao fim.",
             "Se a tua conta foi suspensa por violares os Termos de Uso, podemos não devolver o tempo que falta.",
             "O teste gratuito não custa nada, por isso não há nada a devolver.",
             "O mês grátis do “Convida e ganha” não se troca por dinheiro."
