@@ -1,4 +1,4 @@
-// ── Textos legais da Klaco (versão 1.1: Termos e Segurança como na 1.0; Reembolso como na 1.1) ────────────────────────────────────────
+// ── Textos legais da Klaco (versão 1.1: Termos e Segurança como na 1.0; Reembolso como na 1.0) ────────────────────────────────────────
 // FONTE OFICIAL: PDF "Klaco — Termos de Uso, Reembolso e Segurança" (7 páginas). Transcrição fiel:
 // o texto, os prazos, os contactos, a numeração e os campos entre parênteses rectos estão como no PDF
 // (verificado frase a frase). Única diferença: o ponto "Não damos aconselhamento financeiro." na
