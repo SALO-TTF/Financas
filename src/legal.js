@@ -206,87 +206,81 @@ export const DOCS_LEGAIS = {
       }
     ]
   },
-  "reembolso": {
-    "id": "reembolso",
-    "titulo": "Política de Reembolso",
-    "intro": "Tens 7 dias úteis para desistir de um pagamento e receber o valor de volta, sem teres de dar explicações.",
-    "versaoTexto": "Versão 1.1",
-    "seccoes": [
-      {
-        "t": "1. Quando tens direito a reembolso",
-        "blocos": [
-          {
-            "tabela": {
-              "cab": [
-                "Situação",
-                "O que devolvemos",
-                "Quando podes pedir"
-              ],
-              "linhas": [
-                [
-                  "Queres desistir",
-                  "O valor total que pagaste",
-                  "Em até 7 dias úteis, a contar do dia em que ativámos o teu acesso"
-                ],
-                [
-                  "Pagaste duas vezes sem querer",
-                  "O valor a mais",
-                  "Em até 7 dias úteis, a contar do dia em que ativámos o teu acesso"
-                ]
+  
+"reembolso": {
+  "id": "reembolso",
+  "titulo": "Política de Reembolso",
+  "intro": "Tens 7 dias úteis para desistir de um pagamento e receber o valor de volta, sem teres de dar explicações.",
+  "versaoTexto": "Versão 1.0 · em vigor desde [data de publicação]",
+  "seccoes": [
+    {
+      "t": "1. Quando tens direito a reembolso",
+      "blocos": [
+        {
+          "tabela": {
+            "cab": [
+              "Situação",
+              "O que devolvemos",
+              "Quando podes pedir"
+            ],
+            "linhas": [
+              [
+                "Pagaste duas vezes sem querer",
+                "O valor a mais",
+                "Em até 7 dias úteis, a contar do dia em que ativámos o teu acesso"
               ]
-            }
-          },
-          {
-            "p": "A desistência vale para qualquer pagamento teu, mensal ou anual, incluindo o plano anual a 6.000 Kz da oferta do teste."
-          }
-        ]
-      },
-      {
-        "t": "2. Quando não há reembolso",
-        "blocos": [
-          {
-            "l": [
-              "Passados os 7 dias úteis, e se não for uma das situações acima, o período que pagaste mantém-se até ao fim.",
-              "Se a tua conta foi suspensa por violares os Termos de Uso, podemos não devolver o tempo que falta.",
-              "O teste gratuito não custa nada, por isso não há nada a devolver.",
-              "O mês grátis do “Convida e ganha” não se troca por dinheiro."
             ]
           }
-        ]
-      },
-      {
-        "t": "3. Como pedir",
-        "blocos": [
-          {
-            "p": "Envia uma mensagem para invoice@klaco.app ou para o WhatsApp 952 272 299 com:"
-          },
-          {
-            "ol": [
-              "o teu nome e o e-mail ou telefone da tua conta;",
-              "a data e o valor do pagamento, com o comprovativo;",
-              "o motivo (não é obrigatório para desistir dentro dos 7 dias úteis);",
-              "o IBAN da conta onde queres receber o dinheiro, em teu nome."
-            ]
-          },
-          {
-            "p": "Nunca nos mandes o teu PIN nem os códigos de confirmação. Não precisamos deles."
-          }
-        ]
-      },
-      {
-        "t": "4. O que acontece a seguir",
-        "blocos": [
-          {
-            "l": [
-              "Respondemos ao teu pedido em 2 dias úteis.",
-              "Se verificarmos ser válida a solicitação de reembolso, devolvemos o dinheiro por transferência em 3 dias úteis, sem descontar nenhuma taxa.",
-              "A tua conta volta ao estado em que estava antes do pagamento e os teus dados continuam guardados nos termos habituais."
-            ]
-          }
-        ]
-      }
-    ]
-  },
+        }
+      ]
+    },
+    {
+      "t": "2. Quando não há reembolso",
+      "blocos": [
+        {
+          "l": [
+            "Passados os 7 dias úteis, e se não for a situação acima nenhuma das situações acima, o período que pagaste mantém-se até ao fim.",
+            "Se a tua conta foi suspensa por violares os Termos de Uso, podemos não devolver o tempo que falta.",
+            "O teste gratuito não custa nada, por isso não há nada a devolver.",
+            "O mês grátis do “Convida e ganha” não se troca por dinheiro."
+          ]
+        }
+      ]
+    },
+    {
+      "t": "3. Como pedir",
+      "blocos": [
+        {
+          "p": "Envia uma mensagem para invoice@klaco.app ou para o WhatsApp 952 272 299 com:"
+        },
+        {
+          "ol": [
+            "o teu nome e o e-mail ou telefone da tua conta;",
+            "a data e o valor do pagamento, com o comprovativo;",
+            "o motivo;",
+            "o IBAN da conta onde queres receber o dinheiro, em teu nome."
+          ]
+        },
+        {
+          "p": "Nunca nos mandes o teu PIN nem os códigos de confirmação. Não precisamos deles."
+        }
+      ]
+    },
+    {
+      "t": "4. O que acontece a seguir",
+      "blocos": [
+        {
+          "l": [
+            "Respondemos ao teu pedido em 2 dias úteis.",
+            "Se verificarmos ser válida a solicitação de reembolso, devolvemos o dinheiro por transferência em 3 dias úteis, sem descontar nenhuma taxa.",
+            "A tua conta volta ao estado em que estava antes do pagamento e os teus dados continuam guardados nos termos habituais."
+          ]
+        }
+      ]
+    }
+  ]
+},
+
   "seguranca": {
     "id": "seguranca",
     "titulo": "Política de Segurança",
