@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { supabase, normalizarTelefone } from "./lib/supabase";
 import { LEGAL_VERSAO, DOCS_LEGAIS, ORDEM_DOCS_LEGAIS } from "./legal";
+import { Analytics } from "@vercel/analytics/react";
 
 // ── Origem do registo (canal de aquisição) ─────────────────────────────────────
 // URL → localStorage: guarda ?o=valor (ex.: ?o=fb, ?o=ig, ?o=inf-nome) só na 1.ª visita com origem.
@@ -9683,6 +9684,7 @@ export default function App() {
           onSettings={() => setScreen("settings")}
         />
       )}
+      <Analytics />
     </div>
   );
 }
